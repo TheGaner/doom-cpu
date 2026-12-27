@@ -6,7 +6,7 @@ RISC-DOOM is a 32-bit CPU and system-on-chip built to run Doom. It has a [five-s
 
 The [Arty A7-100T](docs/architecture/arty-a7-soc.md) played all 5,026 frames of shareware DEMO1 at [42.58 FPS](docs/results/arty.md#demo1-on-2026-12-25) in fast LCD mode, measured over UART. The processor also runs in simulation and maps to ASIC standard cells. Board clocks, pins and memory interfaces live outside the core.
 
-The [NuttX console](firmware/nuttx/README.md) runs in simulation. Start Doom from the shell, play E1M1 with scripted controls and quit back to the prompt. The [headless comparison](docs/results/nuttx.md#headless-demo1-throughput) measures the cost against bare TP1.
+The [NuttX console](firmware/nuttx/README.md#arty-bring-up) boots over UART on the Arty. NuttShell [launched E1M1 on the board](docs/results/arty.md#nuttx-over-uart). In simulation, scripted controls play the level and quit back to the prompt. The [headless comparison](docs/results/nuttx.md#headless-demo1-throughput) measures the cost against bare TP1.
 
 ## Quick start
 
@@ -37,6 +37,7 @@ ctest --preset default -R '^risc_doom\.core\.(programs|random|coverage)$'
 | Run Doom in simulation, or build firmware | [Simulation guide](docs/guides/simulate.md) |
 | Change the CPU, a peripheral or a SoC | [Extension guide](docs/guides/extend.md) |
 | Move the SoC to another FPGA | [Portability contract](docs/architecture/portability.md) |
+| Boot NuttShell and launch E1M1 over UART | [Arty console](firmware/nuttx/README.md#arty-bring-up) |
 | Run on the Arty board | [Arty setup](docs/architecture/arty-a7-e1m1.md#run-on-hardware) |
 | Build or view a chip layout | [Physical design guide](docs/guides/physical.md) |
 | Look up an instruction | [ISA](docs/isa/risc-doom.md) |

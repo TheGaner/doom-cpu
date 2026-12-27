@@ -2,12 +2,25 @@
 // The application starts in the boot ROM only after memory is available.
 module arty_a7_game
     #(parameter integer ENABLE_TP1 = 1, CPU_MHZ = 65, GFX_DIVIDE = 40,
+`ifdef CACHED_CONSOLE
+      parameter integer INPUTS_BITS = 9, UART0_RX_DEPTH = 1,
+                        UART0_RX_TRIGGER = 1, UART0_TX_DEPTH = 1,
+                        UART0_TX_TRIGGER = 0,
+`endif
       parameter integer BAUD = 500000, I_INDEX_BITS = 10, D_INDEX_BITS = 9)
     (input wire clk100, reset_n, rx,
      output wire tx,
-`ifdef ARTY_LCD_PINS
+`ifdef CACHED_CONSOLE
+     input wire [7 : 0] buttons,
+`elsif ARTY_LCD_PINS
      input wire btn0,
+`endif
+`ifdef ARTY_LCD_PINS
      output wire lcd_clk, lcd_din, lcd_cs_n, lcd_dc, lcd_reset_n, lcd_bl,
+`endif
+`ifdef CACHED_FLASH
+     input wire flash_miso,
+     output wire flash_mosi, flash_cs_n, flash_wp_n, flash_hold_n,
 `endif
      output wire [3 : 0] led,
      output wire ddr3_ck_p, ddr3_ck_n, ddr3_reset_n, ddr3_cke, ddr3_cs_n,
@@ -21,7 +34,6 @@ module arty_a7_game
     localparam ENABLE_LCD = 1;
 `else
     localparam ENABLE_LCD = 0;
-    wire btn0 = 1'b0;
     wire lcd_clk, lcd_din, lcd_cs_n, lcd_dc, lcd_reset_n, lcd_bl;
     wire unused_lcd =
              |{lcd_clk, lcd_din, lcd_cs_n, lcd_dc, lcd_reset_n, lcd_bl};
@@ -159,6 +171,39 @@ module arty_a7_game
                           .cal_gfx(mem_run),
                           .running(running),
                           .gfx_ok(gfx_ok));
+`ifdef CACHED_FLASH
+    // UG470. The first three USRCCLKO cycles switch CCLK over to the
+    // fabric. Keep the SoC in reset and flash deselected for four cycles.
+    reg [4 : 0] startup_count;
+    wire flash_clk, selected_n;
+    wire flash_live = startup_count[4];
+    always @(posedge cpu_clk)
+        if (!running)
+            startup_count <= 0;
+        else if (!flash_live)
+            startup_count <= startup_count + 1'b1;
+    wire soc_reset = !running || !flash_live;
+    assign flash_cs_n = soc_reset || selected_n;
+    assign flash_wp_n = 1;
+    assign flash_hold_n = 1;
+    wire unused_cfg, unused_mclk, unused_eos, unused_preq;
+    STARTUPE2 configuration(.CFGCLK(unused_cfg),
+                            .CFGMCLK(unused_mclk),
+                            .EOS(unused_eos),
+                            .PREQ(unused_preq),
+                            .CLK(1'b0),
+                            .GSR(1'b0),
+                            .GTS(1'b0),
+                            .KEYCLEARB(1'b1),
+                            .PACK(1'b0),
+                            .USRCCLKO(flash_live ? flash_clk
+                                                 : startup_count[1]),
+                            .USRCCLKTS(1'b0),
+                            .USRDONEO(1'b1),
+                            .USRDONETS(1'b1));
+`else
+    wire soc_reset = !running;
+`endif
     wire halted, executing;
 `ifdef VERILATOR
     wire unused_retire, unused_draw, unused_load_wait;
@@ -168,16 +213,37 @@ module arty_a7_game
                     .ENABLE_LCD(ENABLE_LCD),
                     .CLOCK_HZ(CPU_MHZ * 1000000),
                     .UART0_BAUD(BAUD),
+`ifdef CACHED_CONSOLE
+                    .INPUTS_BITS(INPUTS_BITS),
+                    .UART0_RX_DEPTH(UART0_RX_DEPTH),
+                    .UART0_RX_TRIGGER(UART0_RX_TRIGGER),
+                    .UART0_TX_DEPTH(UART0_TX_DEPTH),
+                    .UART0_TX_TRIGGER(UART0_TX_TRIGGER),
+`endif
                     .I_INDEX_BITS(I_INDEX_BITS),
                     .D_INDEX_BITS(D_INDEX_BITS))
         system_on_chip(.clk(cpu_clk),
-                       .reset(!running),
+                       .reset(soc_reset),
+`ifdef CACHED_FLASH
+                       .flash_clk(flash_clk),
+                       .flash_cs_n(selected_n),
+                       .flash_mosi(flash_mosi),
+                       .flash_miso(flash_miso),
+`endif
                        .gfx_clk(gfx_clk),
                        .gfx_reset(!gfx_ok),
                        .mem_clk(clk),
                        .mem_reset(!mem_run),
                        .rx(rx),
+`ifdef CACHED_CONSOLE
+                       // BTN0 is a console input. Leave the replay latch idle.
+                       .btn0(1'b0),
+                       .buttons({{(INPUTS_BITS - 8){1'b0}}, buttons}),
+`elsif ARTY_LCD_PINS
                        .btn0(btn0),
+`else
+                       .btn0(1'b0),
+`endif
                        .tx(tx),
                        .lcd_clk(lcd_clk),
                        .lcd_din(lcd_din),

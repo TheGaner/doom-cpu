@@ -12,7 +12,9 @@ import results
 
 ROOT = Path(__file__).resolve().parents[2]
 LOCAL_LOADER = ROOT / "build/toolchain/openFPGALoader/bin/openFPGALoader"
+CONSOLES = {"nuttx": "nuttx-nsh", "nuttx-recovery": "nuttx-nsh", "nuttx-lcd": "nuttx-doom-lcd"}
 DDR_GUESTS = {
+    **CONSOLES,
     "e1m1-smoke": "arty-game-smoke",
     "e1m1-cpu": "arty-e1m1-game",
     "e1m1": "arty-e1m1-game-tp1",
@@ -32,6 +34,9 @@ IMAGES = {
     "ddr3": "arty-a7-100t-ddr3",
     **dict.fromkeys(DDR_GUESTS, "arty-a7-100t-game"),
     **dict.fromkeys(LCD_GUESTS, "arty-a7-100t-lcd"),
+    "nuttx": "arty-a7-100t-console",
+    "nuttx-recovery": "arty-a7-100t-flash",
+    "nuttx-lcd": "arty-a7-100t-console-lcd",
 }
 
 
@@ -168,7 +173,10 @@ def run(args):
     guest = DDR_GUESTS.get(args.mode)
     extra = []
     expected = None
-    if guest:
+    if args.mode in CONSOLES:
+        check = "check-arty-ci"
+        extra.append(guest)
+    elif guest:
         check = "check-arty-lcd" if args.mode in LCD_GUESTS else "check-arty-game"
         extra.append(guest)
         if args.mode in DEMO1_MODES:
@@ -186,12 +194,23 @@ def run(args):
             "default",
             "--target",
             check,
-            *(IMAGES[i] for i in images),
+            *([] if args.uart_only else [IMAGES[i] for i in images]),
             *extra,
         ],
         cwd=ROOT,
         check=True,
     )
+    if args.uart_only:
+        # The existing configuration cannot be identified over UART. Never
+        # attribute this run to a bitstream on disk or mark it verified.
+        hardware = {}
+        transfer = prepare_guest(args, args.mode, expected, hardware)
+        Serial, comports = serial_api()
+        path = uart_port(comports(), serial, args.port)
+        if not path:
+            raise RuntimeError("Cannot identify the selected Arty's UART B")
+        with Serial(path, 500000, timeout=1, write_timeout=1, exclusive=True) as port:
+            return transfer(port, hardware)
     for image in images:
         run_image(args, image, serial, expected)
         if image == "lights" and args.mode == "all":
@@ -225,6 +244,11 @@ def prepare_guest(args, image, expected, hardware):
         )
     guest = game.Guest(program)
     hardware.update(guest.identity)
+    if image in CONSOLES:
+        import nuttx
+
+        release = ROOT / "build/targets/nuttx-arty-a7-100t-boot/release.txt"
+        return nuttx.prepare(guest, release.read_bytes().strip(), out, image, args.ask_panel)
     return game.prepare(guest, expected, out, bars=image == "lcd-bars", ask_panel=args.ask_panel)
 
 
@@ -295,11 +319,18 @@ def parse_args(argv=None):
         default="detect",
         nargs="?",
         help="all runs lights and CPU. tp1 runs the 25 MHz RD32IMD and TP1 benchmark. "
-        "ddr3, e1m1 and demo1 modes overwrite volatile DDR3L. e1m1 (TP1) and e1m1-cpu check the first "
+        "nuttx checks NuttShell. nuttx-lcd also launches the LCD game. "
+        "nuttx-recovery tests UART rescue on the flash reader image (hold SW3 on). "
+        "ddr3, e1m1, demo1 and nuttx modes overwrite volatile DDR3L. e1m1 (TP1) and e1m1-cpu check the first "
         "320x200 index buffer against DoomGeneric on the host. demo1 (TP1) and demo1-cpu play the recording. "
         "lcd-bars and demo1-lcd use DDR3L and the Pico-LCD-1.3 on shield pins IO8 through IO13.",
     )
     parser.add_argument("--serial", help="exact USB serial of a confirmed Arty A7-100T")
+    parser.add_argument(
+        "--uart-only",
+        action="store_true",
+        help="send NuttShell to the running recovery loader without reconfiguring the FPGA",
+    )
     parser.add_argument("--port", help="UART B device on the same USB serial")
     parser.add_argument(
         "--trials", type=int, help="repetitions per CPU or TP1 pixel mode or DDR3 test (default 3)"
@@ -328,9 +359,11 @@ def parse_args(argv=None):
     parser.add_argument(
         "--ask-panel",
         action="store_true",
-        help="ask whether the image stayed visible after lcd-bars or demo1-lcd (default unknown)",
+        help="record the operator’s LCD observation (default unknown)",
     )
     args = parser.parse_args(argv)
+    if args.uart_only and args.mode != "nuttx-recovery":
+        parser.error("--uart-only requires nuttx-recovery")
     if (args.timed or args.frames) and args.mode not in DEMO1_MODES:
         parser.error("--timed and --frames require demo1, demo1-cpu or demo1-lcd")
     if args.mode == "demo1-lcd":
@@ -345,8 +378,8 @@ def parse_args(argv=None):
             parser.error("--play cannot be combined with --timed, --frames or --ask-panel")
         if args.lcd_speed != "fast":
             parser.error("--play requires --lcd-speed fast")
-    if args.ask_panel and args.mode not in LCD_GUESTS:
-        parser.error("--ask-panel requires lcd-bars or demo1-lcd")
+    if args.ask_panel and args.mode not in (*LCD_GUESTS, "nuttx-lcd"):
+        parser.error("--ask-panel requires lcd-bars, demo1-lcd or nuttx-lcd")
     if args.trials is not None and (args.mode not in ("pixels", "tp1", "ddr3") or args.trials < 1):
         parser.error("--trials requires pixels, tp1 or ddr3 mode and a positive integer")
     return args

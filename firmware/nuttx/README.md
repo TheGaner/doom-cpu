@@ -1,8 +1,55 @@
 # RD32I console port
 
-This is a flat NuttX image with built-in applications. The simulated boot ROM loads it into DDR over UART. [Start with the shell](#nuttshell) or [play E1M1](#game-task). Flash boot, separate program loading and Ethernet remain open. Check the [compiler's branch range](../../docs/guides/extend.md#change-the-compiler) before enabling larger libraries.
+This is a flat NuttX image with built-in applications. The same boot ROM loads it into DDR over UART in simulation and on the [Arty](#arty-bring-up). [Start with the shell](#nuttshell) or [play E1M1](#game-task). The [standalone image](#standalone-boot-and-recovery) can also start the game from flash. Separate program loading and Ethernet remain open. Check the [compiler's branch range](../../docs/guides/extend.md#change-the-compiler) before enabling larger libraries.
 
 Run `cmake --build --preset default --target check-nuttx` after configuring the root project. It checks the release and guest ABI and runs the kernel and component tests on the interpreter and cached RTL.
+
+## Standalone boot and recovery
+
+Build and test offline with `cmake --build --preset default --target check-nuttx-flash-boot`. This runs [Verilator](../../tests/firmware/check_nuttx_flash.py) from reset through the first LCD frame, plus a preloaded shell test. Build `arty-a7-100t-flash` separately for the FPGA. Neither target writes hardware.
+
+The [tested layout](../../docs/results/arty.md#standalone-nuttx-boot) has two independent regions. Paths are relative to `build/targets/`.
+
+| Flash offset | Contents |
+|---|---|
+| `0x00000000` | Reserve the first 4 MiB for the [configuration bytes](../../tools/arty/bitstream.py) from `arty-a7-100t-flash/arty-a7-100t-flash.bit`. Strip the file header for raw writes. This image includes the boot ROM and [read-only NOR interface](../../docs/architecture/spi-dma.md). |
+| `0x00400000` | `arty-flash-slot/slot.bin` contains a [header](../../tools/arty/flash.py) and a flat NuttX image including Doom and the IWAD. |
+
+The four little-endian header words are `RD01`, padded byte length, its complement and the UART loader's word digest. The ROM checks the header, copies at most 8 MiB to DDR, then checks the entire copy before entry. This detects corruption and assumes trusted images.
+
+Set switches **before** pressing red RESET. SW3 takes precedence.
+
+| Switches | Result |
+|---|---|
+| All off | `FLASH OK`, then NSH runs `doom` once. Quitting the game returns to the shell. |
+| SW2 on | Boot the same image to NuttShell. Turn SW2 off before typing `doom`. |
+| SW3 on | Skip every ROM flash read and enter the 500,000 baud UART loader. |
+| Missing or bad slot | The same `RECOVERY` prompt. A jump is refused until a fresh UART load. |
+
+With operator approval, run `python3 tools/arty/bringup.py nuttx-recovery --uart-only` to load and test NuttShell in DDR. Keep SW3 on when opening UART B because JP2 can reset the board. Clear SW3 and press RESET for normal startup. This recovery works even if the kernel hangs.
+
+If the FPGA cannot configure, SW3 cannot help. Power down, remove [JP1](https://digilent.com/reference/_media/programmable-logic/arty-a7/arty-a7-e2-sch.pdf#page=6) for [JTAG mode](https://docs.amd.com/api/khub/documents/FOs3lXmlcWxBhTIFxVKyGA/content#page=17), reconnect USB and use the known-good `nuttx` command below. It bypasses the entire flash design. To test the flash-capable FPGA over JTAG with SW3 on, use `nuttx-recovery` without `--uart-only`. Both reload only volatile memory.
+
+Before changing persistent storage, preserve two matching complete dumps and a known-good JTAG image outside the build tree. Test the slot first with a volatile configuration and verify the untouched bytes. Replace the configuration separately only after recovery works. JP1 installed selects SPI boot at power-on. Change the jumper with power off.
+
+## Arty bring-up
+
+Build either [board and guest pair](../../docs/architecture/arty-a7-soc.md#which-system-is-running) offline. These commands never contact the board.
+
+```sh
+cmake --build --preset default --target arty-a7-100t-console nuttx-nsh
+cmake --build --preset default --target arty-a7-100t-console-lcd nuttx-doom-lcd
+```
+
+Follow the [Arty setup](../../docs/architecture/arty-a7.md) and close other serial terminals. With the operator's approval, run `python3 tools/arty/bringup.py nuttx` first. It replaces FPGA SRAM and DDR, verifies DDR readback, checks the shell banner and `uname -srm`, then checks a timed sleep and its exit status. It leaves flash untouched. Reopening UART B can reset the board through JP2.
+
+For E1M1, check the [LCD wiring](../../docs/architecture/arty-a7-lcd.md#connect-and-check-the-panel), release all buttons and set all switches off. Run `python3 tools/arty/bringup.py nuttx-lcd --ask-panel`. This repeats the checks with the game image, then sends `doom`. UART confirms startup through status bar initialization. Check the display and move before reporting visibility. Run receipts live under the guest's `hardware/runs/` directory.
+
+| Arty input | BTN0 | BTN1 | BTN2 | BTN3 | SW0 | SW1 | SW2 | SW3 |
+|---|---|---|---|---|---|---|---|---|
+| Action | Fire / confirm | Forward | Right | Left | Use | Back | Pause | Menu |
+
+The [pin assignment](../../cmake/platforms/arty-a7/arty-a7-100t-console.xdc) uses the existing [debounced control stream](boards/common/button_stream.c). Return a switch to off before repeating a press. Automap has no onboard input. BTN0 restarts playback only in the separate bare-metal DEMO1 image.
 
 ## CTest
 
@@ -77,7 +124,7 @@ Build all NuttX code with the [port flags](arch/rd32i/src/cmake/platform.cmake).
 
 ### Game task
 
-Build `nuttx-doom` for the headless console or `nuttx-doom-lcd` for the simulated LCD. Both [images](../examples/doomgeneric/NuttX.cmake) combine NSH, the TP1 renderer and the pinned shareware IWAD. The port exports its public headers and ABI in `application.rsp`. NuttX supplies startup, libc and the scheduler. The [console adapter](../examples/doomgeneric/console_platform.c) uses one game clock for command cutoffs and waits for TP1 at each draw.
+Build `nuttx-doom` for the headless console or `nuttx-doom-lcd` for the LCD console. Both [images](../examples/doomgeneric/NuttX.cmake) combine NSH, the TP1 renderer and the pinned shareware IWAD. The port exports its public headers and ABI in `application.rsp`. NuttX supplies startup, libc and the scheduler. The [console adapter](../examples/doomgeneric/console_platform.c) uses one game clock for command cutoffs and waits for TP1 at each draw.
 
 At the prompt, run `doom` for E1M1. Use New Game to restart before quitting. Quit returns to the shell. Reload the image to launch again. Neither image supports saving games.
 

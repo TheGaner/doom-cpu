@@ -10,6 +10,61 @@ Each `checkpoint_sha256` entry hashes an available raw frame. We recovered 44 of
 
 `panel_visibility` is the receipt's observation. Null means the field was absent, and `unknown` means no observation was recorded. `panel_in_notes` preserves the separate early observations from the [LCD test notes](arty-games.md#lcd-playback). See [earlier runs](#earlier-runs) for the two LCD runs that measured the same rounded rate with different visual outcomes.
 
+## Routed NuttX console images
+
+The [console builds](../../firmware/nuttx/README.md#arty-bring-up) on top of `35d4b8c` enable the interrupt lines, UART queues and input pins. Routed frequency estimates below are in MHz. The board clocks remain 65, 83⅓ and 25 MHz. The two packaged images passed DDR I/O, PLL, crossing and decoded frame checks. The [board runs](#nuttx-over-uart) tested both packages.
+
+| Image | Netlist SHA-256 prefix | Seed | CPU | DDR controller | Graphics | Result |
+|---|---|---:|---:|---:|---:|---|
+| Headless | `7ab8900aa78b` | 4 | 66.81 | 99.08 | 45.78 | Pass |
+| LCD | `abf72282161f` | 4 | 60.63 | 87.93 | 35.19 | CPU miss |
+| Headless | `8e816871a100` | 4 | 66.81 | 99.08 | 45.78 | Packaged |
+| LCD | `c86af78dfc4c` | 2 | 62.33 | 95.91 | 37.10 | CPU miss |
+| LCD | `c86af78dfc4c` | 3 | 65.97 | 84.51 | 42.73 | Packaged |
+
+The first pair predates formatting the wrapper. Source locations changed in the netlist. Both headless builds produced the same configuration hash prefix `382b565161a4`. The LCD configuration starts with `fa8caf5c387d`.
+
+## Standalone NuttX boot
+
+The flash LCD netlist `a0b4dcd909cc` embeds boot ROM `af4df3d16c5a`. Only seed 2 met all three clock requirements. Values are routed estimates in MHz.
+
+| Seed | CPU | DDR controller | Graphics | Result |
+|---:|---:|---:|---:|---|
+| 1 | 59.78 | 89.47 | 36.11 | CPU miss |
+| 2 | 66.50 | 96.39 | 41.14 | Pass |
+| 3 | 62.73 | 82.22 | 34.21 | CPU and DDR miss |
+| 4 | 62.47 | 92.34 | 40.74 | CPU miss |
+| 5 | 62.27 | 92.95 | 39.69 | CPU miss |
+
+**Simulation.** [Flash boot](../../tests/firmware/check_nuttx_flash.py) with slot `8634f59c2227` and guest `261069e5318a` took 421,078,893 CPU clocks through the first LCD frame (6.48 s at 65 MHz). This includes 1,192,099 serial word reads and DDR verification. FPGA configuration and physical DDR calibration are outside the SoC simulation. [ROM tests](../../tests/firmware/check_flash_boot.py) exercised bad images, zero reads with SW3 and verified UART recovery.
+
+**Board recovery.** After two matching full flash reads, JTAG loaded the independent UART configuration `382b565161a4` and guest `af45062a0eea`. NuttShell answered `uname` and returned from the timed sleep (receipt `480c41a41c9a`).
+
+**Board, `35ecd99`.** With an empty slot, the flash-capable configuration `6183dc13ec3c` accepted a verified NuttShell upload (receipt `aadc06172978`). Reopening UART B and repeating with `--uart-only` also worked (`dc4d83e68cbe`). The latter run has no independent bitstream identity.
+
+A fresh 16 MiB dump matched both backups before programming. The programmer verified the 4,768,396-byte slot at `0x00400000`. An independent readback matched the slot and all 12,008,820 bytes outside it, including the original power-on configuration.
+
+**Game slot with a volatile FPGA.** JTAG loaded configuration `6183dc13ec3c` into SRAM. With no UART input, `FLASH OK` arrived 5.702 s after JTAG returned. NuttShell ran `doom`, loaded the IWAD and reached status bar initialization another 0.333 s later. All 1,324 UART bytes matched simulation (receipt `95e5565b2c2b`). UART startup and the first simulated frame have different endpoints. The operator subsequently confirmed E1M1 on the panel. The original receipt retains its unknown visibility field.
+
+**Recovery with a valid slot.** The operator enabled SW3 and pressed RESET. Opening UART B returned `RECOVERY`. The loader answered `?` with `BOOT` and refused `G` before a new upload. The verified NuttShell image answered `uname` and woke from a timed sleep in 112.2 ms (UART-only receipt `69b461f4d669`).
+
+**Standalone FPGA configuration.** A fresh dump matched the installed game and original FPGA configuration. After programming the 3,825,788-byte configuration at offset zero, a full readback verified the new image and all 12,951,428 unchanged bytes. With SW3 on, a JTAG reconfiguration request supplied no bitstream. The FPGA booted from flash, returned `RECOVERY` after 11.90 s, answered `BOOT` and refused a jump before upload. This measures from the host reset command returning to the UART marker, excluding game startup.
+
+**Cold power-on.** With all switches off, the operator disconnected and reconnected USB power and confirmed that E1M1 appeared on the LCD without pressing a button. The host supplied no FPGA image, firmware or game data. UART B stayed closed to avoid a reset. This test verified automatic startup without measuring power-to-picture time.
+
+## NuttX over UART
+
+On 2026-12-27 UTC, the [runner](../../tools/arty/nuttx.py) at `5c5567e` loaded each FPGA image into SRAM and verified the guest in DDR before starting it. The two bitstreams were packaged from the working tree on `35d4b8c` before the board changes were committed as `1d77607`. Flash was untouched.
+
+Both shells reported `NuttX 13.1.1 rd32i` and returned zero from `usleep 100000`. Sleep time includes the USB round trip. Transfer time includes ROM readback. Configuration, guest and receipt identifiers are SHA-256 prefixes.
+
+| Guest | Configuration | Guest SHA | DDR digest | Transfer (s) | Sleep (ms) | Receipt |
+|---|---|---|---|---:|---:|---|
+| NuttShell | `382b565161a4` | `af45062a0eea` | `a813a68c` | 2.958 | 114.1 | `8efae48efd77` |
+| NuttShell + Doom LCD | `fa8caf5c387d` | `ade4e1be934c` | `db4191ca` | 112.378 | 112.2 | `13eae4cf9cd0` |
+
+The LCD guest loaded `doom1.wad` and selected episode 1, map 1. The 1,278 UART bytes from the echoed `doom` command through status bar initialization matched the [LCD simulation](nuttx.md#lcd-pickup) byte for byte. The operator confirmed the game was visible after the receipt closed with panel visibility marked `unknown`. Individual buttons were not separately confirmed.
+
 ## Routed game images on 2026-12-25
 
 Only seed 4 met all three clock requirements in the headless sweep. The

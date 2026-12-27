@@ -50,6 +50,7 @@ include(tests/rtl/arty_graphics/formal/Proof.cmake)
 include(tests/rtl/arty_perf/Proof.cmake)
 include(tests/rtl/irq_timer/Proof.cmake)
 include(tests/rtl/input_levels/Proof.cmake)
+include(tests/rtl/flash_reader/Proof.cmake)
 include(tests/rtl/risc_doom/core/Proof.cmake)
 include(tests/rtl/risc_doom/fetch/Proof.cmake)
 include(tests/rtl/risc_doom/muldiv/Proof.cmake)
@@ -168,6 +169,14 @@ doom_cpu_add_xc7_synthesis(
     ROM arty-a7-pixels-rom
 )
 doom_cpu_add_fpga_rom(arty-game-rom arty-game-boot rd32imd-arty-boot)
+doom_cpu_add_fpga_rom(arty-flash-rom arty-flash-boot rd32imd-flash-boot)
+doom_cpu_add_simulation(
+    arty-flash-sim
+    DESIGN arty_game_soc
+    CONFIG console-flash-lcd
+    APP sim/arty_game
+    ROM arty-flash-rom
+)
 doom_cpu_add_simulation(arty-cache-sim DESIGN arty_cache CONFIG default)
 doom_cpu_add_simulation(arty-graphics-sim DESIGN arty_graphics CONFIG default)
 doom_cpu_add_simulation(arty-graphics-lcd-sim DESIGN arty_graphics CONFIG lcd)
@@ -208,24 +217,22 @@ doom_cpu_add_simulation(
     APP sim/arty_game
     ROM arty-game-rom
 )
-doom_cpu_add_xc7_synthesis(
-    arty-game-synth
-    DESIGN arty_a7_game
-    CONFIG default
-    ROM arty-game-rom
-    ABC9
-    PARTITIONS arty_graphics xc7_ddr3
-)
-doom_cpu_add_xc7_synthesis(
-    arty-lcd-synth
-    DESIGN arty_a7_game
-    CONFIG lcd
-    ROM arty-game-rom
-    ABC9
-    PARTITIONS arty_graphics xc7_ddr3
-)
-add_dependencies(arty-lcd-synth uberddr3)
-add_dependencies(arty-game-synth uberddr3)
+function(arty_cached_synthesis name config rom)
+    doom_cpu_add_xc7_synthesis(
+        arty-${name}-synth
+        DESIGN arty_a7_game
+        CONFIG ${config}
+        ROM ${rom}
+        ABC9
+        PARTITIONS arty_graphics xc7_ddr3
+    )
+    add_dependencies(arty-${name}-synth uberddr3)
+endfunction()
+arty_cached_synthesis(game default arty-game-rom)
+arty_cached_synthesis(lcd lcd arty-game-rom)
+arty_cached_synthesis(console console arty-game-rom)
+arty_cached_synthesis(console-lcd console-lcd arty-game-rom)
+arty_cached_synthesis(flash flash arty-flash-rom)
 doom_cpu_add_fpga_rom(arty-a7-tp1-rom arty-tp1 rd32imd-arty-tp1)
 doom_cpu_add_simulation(arty-a7-tp1-sim DESIGN arty_a7 CONFIG rd32imd-arty-tp1 ROM arty-a7-tp1-rom)
 doom_cpu_add_xc7_synthesis(
@@ -277,27 +284,31 @@ block()
         SEED 9
         ${placement}
     )
-    doom_cpu_add_xc7_bitstream(
-        arty-a7-100t-game
-        arty-game-synth
-        ${board}
-        ${ddr_mhz}
-        CLOCKS ${game_clocks}
-        EXTRA_XDC ${ddr_xdc}
-        VERIFY_IO ${ddr_verify}
-        SEED 4
-        ${placement}
-    )
-    doom_cpu_add_xc7_bitstream(
-        arty-a7-100t-lcd
-        arty-lcd-synth
-        ${board}
-        ${ddr_mhz}
-        CLOCKS ${game_clocks}
-        EXTRA_XDC ${ddr_xdc} cmake/platforms/arty-a7/arty-a7-100t-lcd.xdc
-        VERIFY_IO ${ddr_verify}
-        SEED 4
-        ${placement}
+    function(arty_cached_bitstream name seed)
+        doom_cpu_add_xc7_bitstream(
+            arty-a7-100t-${name}
+            arty-${name}-synth
+            ${board}
+            ${ddr_mhz}
+            CLOCKS ${game_clocks}
+            EXTRA_XDC ${ddr_xdc} ${ARGN}
+            VERIFY_IO ${ddr_verify}
+            SEED ${seed}
+            ${placement}
+        )
+    endfunction()
+    set(lcd_xdc cmake/platforms/arty-a7/arty-a7-100t-lcd.xdc)
+    set(console_xdc cmake/platforms/arty-a7/arty-a7-100t-console.xdc)
+    arty_cached_bitstream(game 4)
+    arty_cached_bitstream(lcd 4 ${lcd_xdc} cmake/platforms/arty-a7/arty-a7-100t-replay.xdc)
+    arty_cached_bitstream(console 4 ${console_xdc})
+    arty_cached_bitstream(console-lcd 3 ${console_xdc} ${lcd_xdc})
+    arty_cached_bitstream(
+        flash
+        2
+        ${console_xdc}
+        ${lcd_xdc}
+        cmake/platforms/arty-a7/arty-a7-100t-flash.xdc
     )
     doom_cpu_add_xc7_bitstream(
         arty-a7-100t-ddr3
@@ -327,6 +338,7 @@ if(BUILD_TESTING)
 endif()
 
 doom_cpu_add_simulation(spi-sim DESIGN spi CONFIG default)
+doom_cpu_add_simulation(flash-reader-sim DESIGN flash_reader CONFIG default)
 doom_cpu_add_simulation(tx-dma-sim DESIGN tx_dma CONFIG default)
 doom_cpu_add_simulation(tx-mmio-arbiter-sim DESIGN tx_mmio_arbiter CONFIG default)
 doom_cpu_add_simulation(tx-mmio-arbiter-next-cycle-sim DESIGN tx_mmio_arbiter CONFIG next-cycle)
