@@ -1,13 +1,17 @@
+#include "console_regs.h"
 #include "machine.h"
+#include "pin_script.h"
 #include "profiles.h"
 #include "rom_image.h"
 #include "spi_lcd.h"
+#include "uart_dialog.h"
 #include "uart_stop_line.h"
 #include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <iostream>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -28,6 +32,9 @@ struct Options
     bool observe_lcd = false, window = false;
     unsigned frame_rate = 0;
     std::optional<std::string_view> marker;
+    std::string_view prompt, burst;
+    const char *dialog = nullptr;
+    const char *pins = nullptr;
     uint64_t limit = 200000000;
 };
 
@@ -54,8 +61,21 @@ bool parse(int argc, char **argv, Options &options)
         const std::string_view arg = argv[i++];
         if (flag == "--profile")
             options.profile = rd::find_profile(arg);
-        else if (flag == "--stop-on-line" && !arg.empty())
+        else if (flag == "--stop-on-line" && UartStopLine::valid(arg))
             options.marker = arg;
+        else if (flag == "--pins" && !options.pins && !arg.empty())
+            options.pins = arg.data();
+        else if (flag == "--dialog" && !options.dialog &&
+                 options.prompt.empty() && !arg.empty())
+            options.dialog = arg.data();
+        else if (flag == "--exchange" && !options.dialog &&
+                 options.prompt.empty() && !arg.empty() &&
+                 arg.find_first_of("\r\n") == arg.npos && i < argc - 1 &&
+                 *argv[i])
+        {
+            options.prompt = arg;
+            options.burst = argv[i++];
+        }
         else if (flag == "--frame-out")
         {
             options.output = arg.data();
@@ -105,6 +125,9 @@ bool parse(int argc, char **argv, Options &options)
             return false;
     }
     if (!options.profile || i != argc - 1 ||
+        (options.pins && (!options.profile->inputs.size || !options.marker)) ||
+        ((options.dialog || !options.prompt.empty()) &&
+         (!options.profile->uart_rx_depth || !options.marker)) ||
         (options.frame_rate && !options.window) ||
         (options.observe_lcd && !options.profile->spi.size))
         return false;
@@ -205,6 +228,7 @@ int main(int argc, char **argv)
     {
         std::fprintf(stderr,
                      "Usage: rd32-interpreter --profile NAME [--max-steps N] "
+                     "[--pins FILE] [--exchange PROMPT BYTES | --dialog FILE] "
                      "[--stop-on-line TEXT] [--spi-lcd] [--frame-out LCD.ppm] "
                      "[--frames-out DIR] [--watch HEXADDR:BYTES] "
                      "[--snapshot STATE.bin] "
@@ -226,13 +250,48 @@ int main(int argc, char **argv)
         lcd.emplace();
     rd::Bus bus(*options.profile, std::move(image), lcd ? &*lcd : nullptr);
     rd::Cpu cpu(options.profile->rom.base);
-    bool stopped = false;
+    bool stopped = false, waiting = !options.prompt.empty();
     UartStopLine stop_line(options.marker);
+    std::optional<PinScript> pins;
+    UartDialog dialog;
+    if (options.dialog && !dialog.open(options.dialog))
+    {
+        std::fputs("Invalid UART dialog\n", stderr);
+        return 1;
+    }
     bus.uart_output = [&](uint8_t ch)
     {
+        if (pins)
+            pins->consume(bus.device_time(), ch);
+        if (waiting)
+        {
+            if (!options.prompt.empty() &&
+                ch == uint8_t(options.prompt.front()))
+                options.prompt.remove_prefix(1);
+            else if (options.prompt.empty() && ch == '\n')
+            {
+                bus.schedule_uart(options.burst);
+                waiting = false;
+            }
+            else
+                throw std::runtime_error("Unexpected UART prompt");
+            return;
+        }
+        if (!options.dialog && bus.receiving_uart())
+            throw std::runtime_error("Guest replied during UART burst");
         if (std::putchar(ch) == EOF)
             throw std::runtime_error("UART output failed");
+        if (auto reply = dialog.consume(ch); !reply.bytes.empty())
+        {
+            if (bus.receiving_uart())
+                throw std::runtime_error("Overlapping UART burst");
+            bus.schedule_uart(reply.bytes, 0, reply.bad_stop);
+        }
         stopped |= stop_line.consume(ch);
+        if (stopped && (!dialog.done() || bus.receiving_uart()))
+            throw std::runtime_error("Incomplete UART dialog");
+        if (stopped && pins && !pins->done())
+            throw std::runtime_error("Incomplete pin script");
         bus.yield_requested |= stopped;
     };
 #ifdef RD32I_FRAMEBUFFER_WINDOW
@@ -252,6 +311,23 @@ int main(int argc, char **argv)
     uint64_t steps = 0, saved = 0, reported = 0;
     try
     {
+        if (options.pins)
+        {
+            std::ifstream input(options.pins);
+            pins.emplace(input, INPUTS_BITS, std::cerr);
+            pins->reset(0);
+            bus.input_pins = [&](uint64_t edge)
+            {
+                return pins->levels(edge);
+            };
+            bus.input_read = [&](uint64_t clock, uint32_t value)
+            {
+                pins->advance(clock);
+                pins->record_read(clock, clock, value);
+            };
+        }
+        if (auto reply = dialog.initial(); !reply.bytes.empty())
+            bus.schedule_uart(reply.bytes, 0, reply.bad_stop);
         while (steps < options.limit && !stopped && !cpu.halted)
         {
             const uint64_t remaining = options.limit - steps;

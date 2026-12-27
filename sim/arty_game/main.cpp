@@ -1,17 +1,25 @@
 #include "Varty_game_soc.h"
 #include "Varty_game_soc___024root.h"
+#include "console_events.h"
+#include "ddr_fill.h"
 #include "pico_lcd.h"
+#include "pin_script.h"
 #include "rom_image.h"
 #include "tp1_profile.h"
+#include "uart_dialog.h"
+#include "uart_stop_line.h"
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <numeric>
+#include <optional>
 #include <string_view>
 #include <vector>
 
@@ -47,6 +55,14 @@ uint32_t frame_digest(const Soc &soc)
     return hash;
 }
 
+uint32_t completed_frame_digest(const Soc &soc)
+{
+    const auto [setup, pixel] = tp1_activity(soc);
+    if (setup || pixel)
+        throw std::runtime_error("TP1 busy at frame retirement");
+    return frame_digest(soc);
+}
+
 // A calibrated controller port with an 11-edge latency and occasional
 // backpressure. Both reads and masked writes retire in acceptance order.
 class Ddr
@@ -58,7 +74,12 @@ class Ddr
     };
     std::array<Reply, 11> pending{};
     unsigned tail = 0, phase = 0;
-    Image memory = Image(1u << 26);
+#ifdef CACHED_CONSOLE
+    static constexpr uint32_t initial_word = cold_ddr_word;
+#else
+    static constexpr uint32_t initial_word = 0;
+#endif
+    Image memory = Image(1u << 26, initial_word);
 
   public:
     uint64_t reads = 0, writes = 0;
@@ -162,8 +183,16 @@ class Board
     size_t written = 0;
     const std::vector<unsigned> edges = clock_schedule();
     Tp1Profile *observer = nullptr;
+    std::optional<uint32_t> profile_pc;
+    ConsoleEvents *events = nullptr;
+    uint32_t frame_limit = 0;
+    struct EndOfFrames
+    {
+    };
+    PinScript *pins;
     size_t index = 0;
     uint64_t cycles = 0, retired = 0, draws = 0;
+    const uint64_t cycle_limit;
     uint32_t last_pc = 0;
     bool allow_halt = false;
     // Sample the wire at the requested rate, independently of the DUT divider.
@@ -211,6 +240,8 @@ class Board
 
     void tick()
     {
+        if (cycles == cycle_limit)
+            fail("Console cycle limit reached");
         unsigned rising;
         do
         {
@@ -227,22 +258,52 @@ class Board
             }
             if ((rising & cpu) && observer)
                 observer->sample_cpu(soc, cycles);
+            if constexpr (ConsoleEvents::available)
+                if ((rising & cpu) && events)
+                    events->sample(soc, retired, ddr.reads, ddr.writes, draws,
+                                   completed_frame_digest);
             if ((rising & cpu) && soc.retire_valid)
             {
+                // Sample the same pre-edge counters as the console trace.
+                if (profile_pc && soc.retire_pc == *profile_pc)
+                    observer->mark(cycles, retired);
                 ++retired;
                 last_pc = soc.retire_pc;
             }
+#ifdef CACHED_CONSOLE
+            const bool drive = pins && (rising & cpu);
+            uint64_t count = 0;
+            if (drive)
+            {
+                count = soc.rootp->arty_game_soc__DOT__interrupts__DOT__count;
+                soc.buttons = pins->advance(cycles + 1);
+            }
+#endif
             soc.clk = (rising & cpu) != 0;
             soc.gfx_clk = (rising & graphics) != 0;
             soc.mem_clk = (rising & memory) != 0;
             soc.eval();
+#ifdef CACHED_CONSOLE
+            // The registered reply immediately after this edge belongs to
+            // the request accepted on it. COUNT was sampled before the edge.
+            if (drive &&
+                soc.rootp->arty_game_soc__DOT__controls__DOT__rsp_valid &&
+                !soc.rootp->arty_game_soc__DOT__controls__DOT__fault)
+                pins->record_read(
+                    cycles, count,
+                    soc.rootp->arty_game_soc__DOT__controls__DOT__rsp_data);
+#endif
             if (simulate_lcd && (rising & cpu))
             {
                 if (const char *error =
                         panel.sample(soc.lcd_cs_n, soc.lcd_clk, soc.lcd_dc,
                                      soc.lcd_din, soc.lcd_reset_n, soc.lcd_bl))
                     fail(error);
-                if (panel.frame_count() != spi_clocks.size())
+                if (events)
+                    events->panel(panel);
+                // The decoder's frame count restarts on reset. Only a
+                // completed CS transaction contributes a timestamp.
+                if (timeline && panel.event() == PicoLcd::Event::Complete)
                 {
                     spi_clocks.push_back(cycles + 1);
                     save_markers();
@@ -253,6 +314,10 @@ class Board
             fail("CPU halted");
         if (++cycles % 20'000'000 == 0)
             progress();
+        // A marker can retire during a UART byte, even the final loader
+        // acknowledgement. Stop on that exact edge, not at the next byte.
+        if (frame_limit && events->frames() == frame_limit)
+            throw EndOfFrames{};
     }
 
     void run(unsigned count)
@@ -261,20 +326,44 @@ class Board
             tick();
     }
 
-    // End at the midpoint of the stop bit. The receiver may respond
-    // immediately, before a whole stop bit has elapsed.
+    // Drive RX independently while sampling TX. Each character spans the
+    // midpoint of the previous stop bit to the midpoint of its own stop bit.
+    UartBurst outgoing;
+    unsigned elapsed = 0;
+
+    void advance_uart(unsigned count)
+    {
+        while (count && !outgoing.bytes.empty())
+        {
+            // A bad stop stays low for the entire bit, then returns to idle.
+            const unsigned duration =
+                10 * bit + (outgoing.bad_stop ? bit - bit / 2 : 0);
+            const unsigned frame = 1 | (uint8_t(outgoing.bytes.front()) << 2) |
+                                   (outgoing.bad_stop ? 0 : 1 << 10);
+            const unsigned slot = (elapsed + bit / 2) / bit;
+            soc.rx = (frame >> slot) & 1;
+            const auto boundary =
+                std::min((slot + 1) * bit - bit / 2, duration);
+            const auto n = std::min(count, boundary - elapsed);
+            run(n);
+            count -= n;
+            elapsed += n;
+            if (elapsed == duration)
+            {
+                elapsed = 0;
+                outgoing.bytes.remove_prefix(1);
+                soc.rx = 1;
+            }
+        }
+        run(count);
+    }
+
     void send(uint8_t value)
     {
-        run(bit - bit / 2);
-        soc.rx = 0;
-        run(bit);
-        for (unsigned i = 0; i < 8; ++i)
-        {
-            soc.rx = (value >> i) & 1;
-            run(bit);
-        }
-        soc.rx = 1;
-        run(bit / 2);
+        const char byte = static_cast<char>(value);
+        outgoing = {{&byte, 1}};
+        advance_uart(10 * bit);
+        outgoing = {};
     }
 
     void send_word(uint32_t word)
@@ -288,26 +377,28 @@ class Board
         // From the middle of one bit to the next, TX may change only on
         // the boundary. Mid-bit sampling alone misses a one-clock error.
         const auto before = soc.tx;
-        run(bit - bit / 2 - 1);
+        advance_uart(bit - bit / 2 - 1);
         if (soc.tx != before)
             fail("Early UART edge");
-        tick();
+        advance_uart(1);
         const auto after = soc.tx;
-        run(bit / 2);
+        advance_uart(bit / 2);
         if (soc.tx != after)
             fail("Late UART edge");
     }
 
-    uint8_t receive(unsigned timeout = 2'000'000)
+    static constexpr uint64_t byte_timeout = 2'000'000;
+
+    uint8_t receive(uint64_t timeout = byte_timeout)
     {
         while (soc.tx && timeout)
         {
-            tick();
+            advance_uart(1);
             --timeout;
         }
         if (soc.tx)
             fail("UART timeout");
-        run(bit / 2);
+        advance_uart(bit / 2);
         if (soc.tx)
             fail("Short UART start bit");
         unsigned value = 0;
@@ -330,18 +421,21 @@ class Board
         return word;
     }
 
-    void expect(std::string_view text, unsigned timeout = 2'000'000)
+    void expect(std::string_view text, uint64_t timeout = byte_timeout,
+                PinScript *guest = nullptr)
     {
         for (unsigned char expected : text)
         {
             auto actual = receive(timeout);
+            if (guest)
+                guest->consume(cycles, actual);
             if (actual != expected)
             {
                 std::fprintf(stderr, "Expected UART 0x%02x, got 0x%02x\n",
                              expected, actual);
                 fail("Unexpected UART response");
             }
-            timeout = 2'000'000;
+            timeout = byte_timeout;
         }
     }
 
@@ -360,7 +454,12 @@ class Board
             if ((i + 1) % 1024 == 0 || i + 1 == image.size())
                 expect(".");
         }
-        expect("V");
+        // Between the last block ACK and V the ROM scans the entire image
+        // in DDR. Allow twice the observed cost per word for this scan only.
+        const uint64_t start = cycles;
+        expect("V", byte_timeout + 64ULL * image.size());
+        std::fprintf(stderr, "DDR readback %zu words in %" PRIu64 " clocks\n",
+                     image.size(), cycles - start);
         if (receive_word() != digest || !ddr.matches(image))
             fail("DDR readback mismatch");
     }
@@ -374,6 +473,8 @@ class Board
         soc.eval();
         run(24);
         soc.reset = soc.gfx_reset = soc.mem_reset = 0;
+        if (pins)
+            pins->reset(cycles);
     }
 
     void expect_boot()
@@ -410,10 +511,120 @@ class Board
   public:
     Ddr ddr;
 
-    explicit Board(Soc &model) : soc(model)
+    explicit Board(Soc &model, uint64_t limit, PinScript *script)
+        : soc(model), pins(script), cycle_limit(limit)
     {
         soc.clk = soc.gfx_clk = soc.mem_clk = 0;
+#ifdef CACHED_CONSOLE
+        soc.buttons = pins ? pins->advance(0) : 0;
+#endif
         reset();
+    }
+
+    void profile_at(uint32_t pc, Tp1Profile &profile)
+    {
+        profile_pc = pc;
+        observer = &profile;
+    }
+
+  private:
+    void run_console(const Image &image, std::string_view marker,
+                     std::string_view prompt, std::string_view burst,
+                     UartDialog &dialog, bool preload)
+    {
+        const bool trace_uart = events && !dialog.done();
+        auto boot_guest = [&]()
+        {
+            // Check immediately after reset. Retaining the previous boot's
+            // timestamps once grew the list by one entry per clock.
+            if (!spi_clocks.empty())
+                fail("Console retained DEMO1 timestamps");
+            if (preload)
+            {
+                // Only the test ROM jumps directly to the preloaded image.
+                ddr.preload(image);
+                std::fputs("DDR preloaded, upload skipped\n", stderr);
+            }
+            else if (!image.empty())
+            {
+                expect_boot();
+                upload(image, false);
+                send('G');
+                expect("+");
+            }
+            if (trace_uart)
+                events->start_dialog();
+            outgoing = dialog.initial();
+        };
+        boot_guest();
+        // A half-duplex exchange. Host bytes arrive back to back. The
+        // guest waits until the last byte before replying.
+        if (!burst.empty())
+        {
+            // A console may initialize the panel before accepting input.
+            // Only the first prompt byte gets the remaining cycle budget.
+            expect(prompt, cycle_limit - cycles, pins);
+            expect("\n", 2'000'000, pins);
+            for (unsigned char byte : burst)
+                send(byte);
+        }
+        UartStopLine stop(marker);
+        for (;;)
+        {
+            const auto byte = receive(UINT64_MAX);
+            if (pins)
+                pins->consume(cycles, byte);
+            if (events)
+                events->stop_bit(byte, bit - bit / 2);
+            if (std::putchar(byte) == EOF ||
+                (byte == '\n' && std::fflush(stdout)))
+                fail("UART output failed");
+            if (!frame_limit && stop.consume(byte))
+                break;
+            const auto reply = dialog.consume(byte);
+            if (!reply.reset && reply.bytes.empty())
+                continue;
+            if (!outgoing.bytes.empty())
+                fail("Overlapping UART burst");
+            if (reply.reset)
+            {
+                // Finish this stop bit before asserting all reset inputs.
+                // Keep the same DDR model, clocks and total cycle budget.
+                advance_uart(bit - bit / 2);
+                reset();
+                stop = UartStopLine(marker);
+                boot_guest();
+            }
+            else
+                outgoing = reply;
+        }
+    }
+
+  public:
+    void console(const Image &image, std::string_view marker,
+                 std::string_view prompt, std::string_view burst,
+                 ConsoleEvents *trace, UartDialog &dialog, bool preload,
+                 uint32_t limit)
+    {
+        events = trace;
+        frame_limit = limit;
+        try
+        {
+            run_console(image, marker, prompt, burst, dialog, preload);
+        }
+        catch (const EndOfFrames &)
+        {
+            // The serial and frame stops share the same completion checks.
+        }
+        if (!dialog.done() || !outgoing.bytes.empty())
+            fail("Incomplete UART dialog");
+        if (pins && !pins->done())
+            fail("Incomplete pin script");
+        if (!image.empty() && !soc.executing)
+            fail("Guest did not execute from DDR");
+        frame_limit = 0;
+        events = nullptr;
+        progress();
     }
 
     void check_map(const Image &image)
@@ -923,14 +1134,119 @@ class Board
 } // namespace
 
 int main(int argc, char **argv)
+try
 {
     if (argc == 2 && std::string_view(argv[1]) == "--model")
     {
         std::puts(MODEL_CONFIG);
         return 0;
     }
+    std::optional<uint32_t> profile_pc;
+    const char *profile_file = nullptr;
+    if (argc >= 8 && std::string_view(argv[argc - 3]) == "--profile-pc" &&
+        (std::string_view(argv[1]) == "--demo1-timed" ||
+         std::string_view(argv[argc - 5]) == "--cycles"))
+    {
+        profile_pc = ConsoleEvents::address(argv[argc - 2]);
+        profile_file = argv[argc - 1];
+        if (!profile_pc || !*profile_file)
+        {
+            std::fputs("Invalid profile PC or file\n", stderr);
+            return 1;
+        }
+        argc -= 3;
+    }
     const bool data_port =
         argc == 2 && std::string_view(argv[1]) == "--data-port";
+    uint64_t limit = UINT64_MAX;
+    const bool console =
+        RESET_PC == 0 && argc >= 2 && std::string_view(argv[1]) == "--console";
+    std::string_view prompt, burst;
+    const char *pin_file = nullptr, *dialog_file = nullptr;
+    const bool rom_only =
+        data_port ||
+        (console &&
+         (argc == 6 || (argc >= 3 && std::string_view(argv[2]) == "--pins")));
+    bool preload = false;
+    uint32_t frame_limit = 0;
+    int event_arg = 0;
+    const char *frame_pc = nullptr;
+    if (console)
+    {
+        int i = rom_only ? 2 : 3;
+        const int stop = argc - 4;
+        if (ConsoleEvents::available && !rom_only && i < stop &&
+            std::string_view(argv[i]) == "--preload")
+        {
+            preload = true;
+            ++i;
+        }
+        if (ConsoleEvents::available && i + 2 <= stop &&
+            std::string_view(argv[i]) == "--pins" && *argv[i + 1])
+        {
+            pin_file = argv[i + 1];
+            i += 2;
+        }
+        if (!rom_only && i + 3 <= stop &&
+            std::string_view(argv[i]) == "--exchange" && *argv[i + 1] &&
+            *argv[i + 2])
+        {
+            prompt = argv[i + 1];
+            burst = argv[i + 2];
+            i += 3;
+        }
+        else if (!rom_only && i + 2 <= stop &&
+                 std::string_view(argv[i]) == "--dialog")
+        {
+            dialog_file = argv[i + 1];
+            i += 2;
+        }
+        if (!rom_only && ConsoleEvents::available && i + 3 <= stop &&
+            std::string_view(argv[i]) == "--events")
+        {
+            event_arg = i;
+            i += 3;
+            if (i + 2 == stop && std::string_view(argv[i]) == "--frame-pc")
+            {
+                frame_pc = argv[i + 1];
+                i += 2;
+            }
+        }
+        std::string_view count(argv[argc - 1]);
+        const auto end = count.data() + count.size();
+        const auto parsed = std::from_chars(count.data(), end, limit);
+        bool valid_stop = false;
+        if (i == stop)
+        {
+            const std::string_view option(argv[stop]), value(argv[stop + 1]);
+            if (option == "--stop-on-line")
+                valid_stop = UartStopLine::valid(value);
+            else if (frame_pc && option == "--stop-after-frames")
+            {
+                const auto last = value.data() + value.size();
+                auto result = std::from_chars(value.data(), last, frame_limit);
+                valid_stop = result.ec == std::errc{} && result.ptr == last &&
+                             frame_limit != 0;
+            }
+        }
+        if (i != stop || std::string_view(argv[2]) == "--preload" ||
+            prompt.find_first_of("\r\n") != std::string_view::npos ||
+            !valid_stop || std::string_view(argv[argc - 2]) != "--cycles" ||
+            parsed.ec != std::errc{} || parsed.ptr != end || !limit)
+        {
+            std::fprintf(
+                stderr,
+                "Usage: %s --console [image.bin] %s[--exchange PROMPT "
+                "BYTES | --dialog FILE]%s (--stop-on-line LINE | "
+                "--stop-after-frames N) --cycles N [--profile-pc HEX FILE]\n",
+                argv[0],
+                ConsoleEvents::available ? "[--preload] [--pins FILE] " : "",
+                ConsoleEvents::available
+                    ? " [--events FILE HEX_PC[,HEX_PC...] [--frame-pc HEX_PC]]"
+                    : "");
+            return 1;
+        }
+    }
     const bool map = (RESET_PC == 0 || simulate_lcd) && argc == 3 &&
                      std::string_view(argv[1]) == "--map";
     const bool handshake_only = argc == 4 &&
@@ -962,18 +1278,26 @@ int main(int argc, char **argv)
                            ? (argc == 6 || prefix)
                            : (argc == 3 || argc == 5 || prefix) &&
                                  std::string_view(argv[1]) == "--demo1-timed";
-    if (!map && !((smoke || data_port) && RESET_PC == 0) &&
+    if (profile_pc && !((console && ConsoleEvents::available && !rom_only) ||
+                        (timed && !profile && argc >= 5)))
+    {
+        std::fputs("Invalid profile mode\n", stderr);
+        return 1;
+    }
+    if (!console && !map && !((smoke || data_port) && RESET_PC == 0) &&
         !((game || demo1 || timed || bars || replay) && RESET_PC == DDR_BASE))
     {
         std::fprintf(
             stderr, "Usage: %s %s\n", argv[0],
             RESET_PC == 0
                 ? "--boot-smoke image.bin [--handshake-only] | --data-port | "
-                  "--map image.bin"
+                  "--map image.bin | --console [image.bin] --stop-on-line LINE "
+                  "--cycles N"
                 : "--game image.bin frame.idx [--require-tp1] | "
                   "--demo1 image.bin reference_dir | "
                   "--demo1-timed image.bin [reference_dir frames.csv "
-                  "[--short]] | --demo1-profile image.bin reference_dir "
+                  "[--short] [--profile-pc HEX FILE]] | "
+                  "--demo1-profile image.bin reference_dir "
                   "frames.csv metrics.csv [--short]");
         if (simulate_lcd)
             std::fprintf(stderr, "LCD options: --map image.bin | "
@@ -985,6 +1309,13 @@ int main(int argc, char **argv)
     }
     // A failed replay must never leave a previous run looking current.
     std::ofstream trace, metrics;
+    if (profile_pc &&
+        ((timed && std::string_view(argv[4]) == profile_file) ||
+         (event_arg && std::string_view(argv[event_arg + 1]) == profile_file)))
+    {
+        std::fputs("Invalid profile file: same as trace\n", stderr);
+        return 1;
+    }
     if (timed && argc >= 5)
     {
         trace.open(argv[4]);
@@ -994,17 +1325,18 @@ int main(int argc, char **argv)
             return 1;
         }
     }
-    if (profile)
+    if (profile || profile_pc)
     {
-        metrics.open(argv[5]);
+        const char *file = profile ? argv[5] : profile_file;
+        metrics.open(file);
         if (!metrics)
         {
-            std::fprintf(stderr, "Cannot open TP1 metrics %s\n", argv[5]);
+            std::fprintf(stderr, "Cannot open TP1 metrics %s\n", file);
             return 1;
         }
     }
-    auto image = data_port ? Image{} : load_rom(argv[2], IMAGE_SIZE);
-    if ((!data_port && image.empty()) || !std::ifstream("boot.mem"))
+    auto image = rom_only ? Image{} : load_rom(argv[2], IMAGE_SIZE);
+    if ((!rom_only && image.empty()) || !std::ifstream("boot.mem"))
     {
         std::fprintf(stderr, "Missing boot.mem or required game image\n");
         return 1;
@@ -1034,8 +1366,48 @@ int main(int argc, char **argv)
     VerilatedContext context;
     context.threads(1);
     Soc soc(&context);
-    Board board(soc);
-    if (map)
+    std::optional<PinScript> pins;
+#ifdef CACHED_CONSOLE
+    if (pin_file)
+    {
+        std::ifstream input(pin_file);
+        try
+        {
+            pins.emplace(input, INPUTS_BITS, std::cerr);
+        }
+        catch (const std::invalid_argument &e)
+        {
+            std::fprintf(stderr, "%s\n", e.what());
+            return 1;
+        }
+    }
+#endif
+    Board board(soc, limit, pins ? &*pins : nullptr);
+    Tp1Profile samples;
+    if (profile_pc)
+        board.profile_at(*profile_pc, samples);
+    if (console)
+    {
+        UartDialog dialog;
+        if (dialog_file && !dialog.open(dialog_file, true))
+        {
+            std::fputs("Invalid UART dialog\n", stderr);
+            return 1;
+        }
+        ConsoleEvents events;
+        if (event_arg &&
+            !events.open(argv[event_arg + 1], argv[event_arg + 2], frame_pc))
+        {
+            std::fprintf(stderr, "Invalid event path or PC list\n");
+            return 1;
+        }
+        board.console(image, argv[argc - 3], prompt, burst,
+                      event_arg ? &events : nullptr, dialog, preload,
+                      frame_limit);
+        if (event_arg)
+            events.close();
+    }
+    else if (map)
         board.check_map(image);
     else if (data_port)
         board.check_data_port();
@@ -1055,4 +1427,24 @@ int main(int argc, char **argv)
     else if (game || (smoke && !handshake_only))
         board.check(expected, smoke, require_tp1);
     soc.final();
+    if (profile_pc)
+    {
+        if (samples.empty())
+        {
+            std::fputs("Profile PC never retired\n", stderr);
+            return 1;
+        }
+        samples.write(metrics);
+        metrics.close();
+        if (!metrics)
+        {
+            std::fputs("Cannot save PC profile\n", stderr);
+            return 1;
+        }
+    }
+}
+catch (const std::runtime_error &e)
+{
+    std::fprintf(stderr, "%s\n", e.what());
+    return 1;
 }

@@ -3,6 +3,7 @@
 #include "doomdef.h"
 #include "doomgeneric.h"
 #include "doomstat.h"
+#include "frame_digest.h"
 #include "i_video.h"
 
 #include <stdint.h>
@@ -78,25 +79,6 @@ size_t doomgeneric_benchmark_wad_size;
 static unsigned captured_frames;
 static uint32_t clock_ms = 1;
 
-#ifdef ARTY_DEMO1
-/* Match tools/arty/pixels.py. Read each group of four indices in a
- * single graphics SRAM transfer, without aliasing the byte buffer. */
-static uint32_t frame_digest(void)
-{
-    uint32_t hash = 2166136261u;
-    for (size_t i = 0; i < sizeof(doom_framebuffer); i += 4)
-    {
-        uint32_t word;
-        __builtin_memcpy(&word, doom_framebuffer + i, sizeof(word));
-#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-        word = __builtin_bswap32(word);
-#endif
-        hash = (hash ^ word) * 16777619u;
-    }
-    return hash;
-}
-#endif
-
 static _Noreturn void fail(const char *message)
 {
 #ifdef DOOMGENERIC_BENCH_NATIVE
@@ -123,7 +105,7 @@ static void capture_frame(void)
     }
     if (fwrite(table, 1, sizeof(table), palettes) != sizeof(table))
         fail("Cannot write DEMO1 palette");
-    uint32_t digest = frame_digest();
+    uint32_t digest = frame_digest(doom_framebuffer);
     for (unsigned shift = 0; shift < 32; shift += 8)
         if (fputc((digest >> shift) & 255, hashes) == EOF)
             fail("Cannot write DEMO1 hashes");
@@ -166,12 +148,7 @@ static uint8_t *load_wad(const char *path)
  * pickups and power-ups. Only PRESENT makes the new colors visible. */
 void I_SetPalette(byte *palette)
 {
-    for (unsigned i = 0; i < 256; ++i, palette += 3)
-    {
-        uint16_t rgb565 = ((palette[0] & 0xf8) << 8) |
-                          ((palette[1] & 0xfc) << 3) | (palette[2] >> 3);
-        lcd_set_color(i, rgb565);
-    }
+    lcd_set_palette(palette);
 }
 #endif
 
@@ -208,7 +185,7 @@ static void benchmark_frame_ready(void)
     if (!verify)
         return;
 
-    uint32_t digest = frame_digest();
+    uint32_t digest = frame_digest(doom_framebuffer);
     for (unsigned shift = 0; shift < 32; shift += 8)
         send_byte(digest >> shift);
     /* Keep this frame immutable until the host has checked it. */

@@ -22,6 +22,8 @@ if(NOT EXISTS "${engine}/doomgeneric.c")
     add_custom_target(arty-e1m1-reference DEPENDS doomgeneric-source)
     add_custom_target(arty-e1m1-game DEPENDS doomgeneric-source)
     add_custom_target(arty-e1m1-game-tp1 DEPENDS doomgeneric-source)
+    add_custom_target(nuttx-doom DEPENDS doomgeneric-source)
+    add_custom_target(check-nuttx-doom DEPENDS doomgeneric-source)
     return()
 endif()
 
@@ -185,7 +187,6 @@ function(add_doomgeneric_image profile image)
     if(GAME_DEMO1)
         set(platform_sources "${benchmark_platform}" arty_memory.c)
         list(APPEND image_options -DARTY_DEMO1=1)
-        list(REMOVE_ITEM sources "${engine}/r_things.c")
         if("tp1" IN_LIST instances)
             set(library doomgeneric-demo1-tp1)
             if("lcd" IN_LIST instances)
@@ -194,23 +195,15 @@ function(add_doomgeneric_image profile image)
             endif()
             list(APPEND options -DARTY_DEMO1=1)
             list(APPEND source_headers "${CMAKE_CURRENT_SOURCE_DIR}/arty_fuzz.h")
-            list(TRANSFORM sources REPLACE "^.*/r_draw[.]c$" "${demo1_dir}/tp1/r_draw.c")
-            list(
-                REMOVE_ITEM sources
-                "${e1m1_prepared}/r_data.c"
-                "${e1m1_prepared}/r_plane.c"
-                "${e1m1_prepared}/r_segs.c"
-            )
-            list(
-                APPEND sources
-                "${demo1_dir}/r_things.c"
-                "${demo1_dir}/tp1/r_data.c"
-                "${demo1_dir}/tp1/r_plane.c"
-                "${demo1_dir}/tp1/r_segs.c"
-            )
+            set(sources ${demo1_tp1_sources})
         else()
             set(library doomgeneric-demo1)
-            list(REMOVE_ITEM sources "${engine}/r_data.c" "${engine}/r_plane.c")
+            list(
+                REMOVE_ITEM sources
+                "${engine}/r_data.c"
+                "${engine}/r_plane.c"
+                "${engine}/r_things.c"
+            )
             list(APPEND sources ${demo1_cpu_sources})
             list(APPEND options "-I${CMAKE_CURRENT_SOURCE_DIR}")
             list(APPEND source_headers "${CMAKE_CURRENT_SOURCE_DIR}/demo1_cpu.h")
@@ -266,7 +259,76 @@ add_doomgeneric_image(rd32imd-demo1 arty-demo1-game DEMO1)
 add_doomgeneric_image(rd32imd-demo1-tp1 arty-demo1-game-tp1 DEMO1)
 add_doomgeneric_image(rd32imd-demo1-lcd arty-demo1-game-lcd DEMO1)
 
+set(input_source "${prepared}/console_input_events.c")
+doomgeneric_patch_source(
+    "${engine}/i_input.c"
+    "${patches}/console-releases.patch"
+    "${input_source}"
+)
+include(NuttX.cmake)
+
 if(BUILD_TESTING)
+    # Live play needs the same composite padding and sprite clamp as DEMO1.
+    set(command_sources ${reference_sources} "${demo1_dir}/r_data.c" "${demo1_dir}/r_things.c")
+    list(REMOVE_ITEM command_sources "${engine}/i_input.c" "${engine}/i_timer.c")
+    add_library(
+        doom-console-native
+        OBJECT
+        EXCLUDE_FROM_ALL
+        console_game.c
+        console_input.c
+        "${input_source}"
+        ${command_sources}
+    )
+    target_include_directories(doom-console-native PUBLIC "${engine}" "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_definitions(
+        doom-console-native
+        PUBLIC ${doomgeneric_defines} DOOMGENERIC_BENCH_NATIVE
+    )
+    target_compile_options(
+        doom-console-native
+        PUBLIC -O2 -funsigned-char ${doomgeneric_compile_options}
+    )
+    foreach(test IN ITEMS command level)
+        set(target "doom-${test}-test")
+        add_executable(
+            ${target}
+            EXCLUDE_FROM_ALL
+            "${PROJECT_SOURCE_DIR}/tests/software/doom_${test}s.c"
+        )
+        target_link_libraries(${target} PRIVATE doom-console-native)
+        set_target_properties(
+            ${target}
+            PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/targets/${target}"
+        )
+    endforeach()
+    target_sources(doom-level-test PRIVATE console_buttons.c)
+    target_link_libraries(doom-level-test PRIVATE button-stream-native)
+    add_dependencies(doom-level-test doomgeneric-wad)
+    add_test(
+        NAME doom.console.levels
+        COMMAND doom-level-test "${doomgeneric_wad}" "${CACHED_CPU_HZ}"
+    )
+    add_test(
+        NAME doom.console.walk
+        COMMAND
+            "${Python3_EXECUTABLE}" -I -B "${PROJECT_SOURCE_DIR}/tests/software/check_doom_walk.py"
+            "$<TARGET_FILE:doom-level-test>" "${doomgeneric_wad}" "${CACHED_CPU_HZ}"
+    )
+    add_test(
+        NAME doom.console.commands
+        COMMAND
+            "${Python3_EXECUTABLE}" -I -B
+            "${PROJECT_SOURCE_DIR}/tests/software/check_doom_commands.py"
+            "$<TARGET_FILE:doom-command-test>" "${CACHED_CPU_HZ}"
+    )
+    set_tests_properties(
+        doom.console.commands
+        doom.console.levels
+        doom.console.walk
+        PROPERTIES LABELS "doom;guest-ci"
+    )
+
     set(tp1_image "${PROJECT_BINARY_DIR}/targets/doom-index-uncompressed-rd32imd-tp1")
     add_executable(
         doom-tp1-zone-test

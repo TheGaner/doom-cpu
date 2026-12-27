@@ -25,6 +25,8 @@ endif()
 include(cmake/Design.cmake)
 include(cmake/designs/Pong.cmake)
 include(cmake/designs/Uart.cmake)
+include(cmake/designs/IrqTimer.cmake)
+include(cmake/designs/InputLevels.cmake)
 include(cmake/designs/Spi.cmake)
 include(cmake/designs/TxDma.cmake)
 include(cmake/designs/TexelPipeline.cmake)
@@ -46,9 +48,12 @@ include(tests/rtl/arty_cache/Proof.cmake)
 include(tests/rtl/arty_decode/Proof.cmake)
 include(tests/rtl/arty_graphics/formal/Proof.cmake)
 include(tests/rtl/arty_perf/Proof.cmake)
+include(tests/rtl/irq_timer/Proof.cmake)
+include(tests/rtl/input_levels/Proof.cmake)
 include(tests/rtl/risc_doom/core/Proof.cmake)
 include(tests/rtl/risc_doom/fetch/Proof.cmake)
 include(tests/rtl/risc_doom/muldiv/Proof.cmake)
+include(tests/rtl/uart/Proof.cmake)
 
 doom_cpu_add_simulation(sram-arbiter-sim DESIGN sram_arbiter CONFIG default)
 doom_cpu_add_simulation(texel-colormap-cache-sim DESIGN texel_colormap_cache CONFIG default)
@@ -133,6 +138,8 @@ if(BUILD_TESTING)
     include(tests/cmake/SocProfileCases.cmake)
 endif()
 include(firmware/Images.cmake)
+include(tests/firmware/NuttXLane.cmake)
+add_subdirectory(firmware/nuttx)
 
 include(cmake/flows/Xc7.cmake)
 doom_cpu_add_simulation(arty-a7-lights-sim DESIGN arty_a7_lights CONFIG default)
@@ -178,6 +185,15 @@ doom_cpu_add_simulation(
     APP sim/arty_game
     ROM arty-game-rom
 )
+foreach(config IN ITEMS console console-lcd console-shallow-lcd)
+    doom_cpu_add_simulation(
+        arty-${config}-sim
+        DESIGN arty_game_soc
+        CONFIG ${config}
+        APP sim/arty_game
+        ROM arty-game-rom
+    )
+endforeach()
 doom_cpu_add_simulation(
     arty-game-sim
     DESIGN arty_game_soc
@@ -315,6 +331,11 @@ doom_cpu_add_simulation(tx-dma-sim DESIGN tx_dma CONFIG default)
 doom_cpu_add_simulation(tx-mmio-arbiter-sim DESIGN tx_mmio_arbiter CONFIG default)
 doom_cpu_add_simulation(tx-mmio-arbiter-next-cycle-sim DESIGN tx_mmio_arbiter CONFIG next-cycle)
 doom_cpu_add_simulation(uart-sim DESIGN uart CONFIG default)
+doom_cpu_add_simulation(uart-buffered-sim DESIGN uart CONFIG buffered)
+doom_cpu_add_simulation(uart-batched-sim DESIGN uart CONFIG batched)
+doom_cpu_add_simulation(uart-duplex-sim DESIGN uart CONFIG duplex)
+doom_cpu_add_simulation(irq-timer-sim DESIGN irq_timer CONFIG default)
+doom_cpu_add_simulation(input-levels-sim DESIGN input_levels CONFIG default)
 doom_cpu_add_simulation(pong-sim DESIGN pong CONFIG default)
 add_custom_target(pong)
 add_dependencies(pong pong-sim)

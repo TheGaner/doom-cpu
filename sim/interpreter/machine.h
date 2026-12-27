@@ -3,9 +3,11 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -30,6 +32,10 @@ struct Profile
     uint32_t clocks_per_bit, half_period;
     // Optional CPU-only RAM. DMA and texel engines still use ram exclusively.
     Window data{}, scratch{};
+    Window timer{}, inputs{};
+    uint32_t uart_rx_depth = 0;
+    uint32_t uart_rx_trigger = 1;
+    uint32_t uart_tx_depth = 1, uart_tx_trigger = 0;
 };
 
 class Bus
@@ -40,17 +46,21 @@ class Bus
     {
         const uint32_t i = (pc - profile.rom.base) / 4;
         static constexpr Instruction unmapped{Op::Illegal, 0, 0, 0, 0};
-        return i < code.size() ? code[i] : unmapped;
+        if (i < code.size())
+            return code[i];
+        return profile.rom.contains(pc) ? unused_instruction : unmapped;
     }
     bool can_skip_poll() const
     {
         return status == Busy && profile.spi.size && dest == profile.spi.base &&
-               !uart_end && count > 1;
+               !uart_event && count > 1;
     }
     uint32_t fetch(uint32_t pc) const
     {
         const uint32_t i = (pc - profile.rom.base) / 4;
-        return profile.rom.contains(pc) && i < rom.size() ? rom[i] : 0;
+        if (!profile.rom.contains(pc))
+            return 0;
+        return i < rom.size() ? rom[i] : unused_word;
     }
     // The CPU supplies naturally aligned accesses of one, two or four bytes.
     [[gnu::always_inline]] std::optional<uint32_t> load(uint32_t address,
@@ -69,16 +79,7 @@ class Bus
                                       uint32_t value)
     {
         auto *bytes = cpu_ram(address);
-        const bool in_texel = !bytes && profile.texel.contains(address);
-        if (in_texel)
-        {
-            if (!store_texel(address - profile.texel.base, width, value))
-                return false;
-        }
-        else if (!bytes && !profile.rom.contains(address) &&
-                 !profile.uart.contains(address) &&
-                 !profile.spi.contains(address) &&
-                 !profile.dma.contains(address))
+        if (!bytes && !store_device(address, width, value))
             return false;
         if (address < watch_end && uint64_t{address} + width > watch_begin)
         {
@@ -90,30 +91,49 @@ class Bus
             for (unsigned i = 0; i < width; ++i)
                 bytes[i] = value >> (8 * i);
         }
-        else if (!in_texel)
-            store_device(address, width, value);
         return true;
     }
     void tick()
     {
-        if (spi_end || uart_end || status == Busy)
-            advance_devices(now + 1);
+        begin_cpu_step();
+        end_cpu_step();
+    }
+    bool free_running() const
+    {
+        return profile.timer.size || profile.inputs.size ||
+               profile.uart_rx_depth;
     }
     void begin_cpu_step()
+    {
+        begin_cpu_step(free_running());
+    }
+    void begin_cpu_step(bool clocked)
     {
         // The CPU's DMA register write and the device's final byte can share
         // this tick. Busy at its start causes the DMA to ignore the write.
         const bool dma_was_busy = status == Busy;
-        tick();
+        if (clocked)
+            defer_rx = true;
+        if (clocked || spi_end || uart_event || status == Busy)
+            advance_devices(now + 1);
         dma_completed_on_cpu_tick = dma_was_busy && status == Done;
     }
-    void end_cpu_step()
+    void end_cpu_step(bool clocked = true)
     {
+        // RX samples on the same edge as the CPU's access. A pop frees
+        // room before an arrival and a new error wins over a clear.
+        if (clocked)
+        {
+            defer_rx = false;
+            if (now == rx_next && receiving_uart())
+                receive_uart();
+        }
         dma_completed_on_cpu_tick = false;
     }
     bool interrupt_pending() const
     {
-        return status == Done || status == Error;
+        return status == Done || status == Error ||
+               (irq_enable && (irq_sources() & irq_enable));
     }
     uint64_t skip_poll(uint32_t address, uint32_t expected, uint64_t budget);
     bool yield_requested = false;
@@ -132,8 +152,23 @@ class Bus
     const Profile profile;
     // Already-received UART bytes. The host owns storage until consumed.
     std::span<const uint8_t> uart_input;
+    // Timed 8N1 frames. Zero delay selects one full character. A bad
+    // stop bit discards each affected frame and latches a framing error.
+    void schedule_uart(std::string_view bytes, uint64_t first_delay = 0,
+                       bool bad_stop = false);
+    bool receiving_uart() const
+    {
+        return rx_next != UINT64_MAX;
+    }
     // TX bytes become visible after the character has finished shifting.
     std::function<void(uint8_t)> uart_output;
+    // Raw input levels at a CPU edge, numbered from one after reset.
+    std::function<uint32_t(uint64_t)> input_pins;
+    std::function<void(uint64_t, uint32_t)> input_read;
+    uint64_t device_time() const
+    {
+        return now;
+    }
 
   private:
     enum class SerialAccess
@@ -164,7 +199,7 @@ class Bus
         return load_bytes(ram.data() + (address - profile.ram.base), width);
     }
     std::optional<uint32_t> load_device(uint32_t address, unsigned width);
-    void store_device(uint32_t address, unsigned width, uint32_t value);
+    bool store_device(uint32_t address, unsigned width, uint32_t value);
     bool store_texel(uint32_t offset, unsigned width, uint32_t value);
     struct TexelRegisters;
     bool draw_texels(const TexelRegisters &command, bool column,
@@ -189,13 +224,24 @@ class Bus
     void start_dma(uint8_t command);
     void send_spi(uint8_t byte);
     void send_uart(uint8_t byte);
+    void advance_uart_tx();
+    void receive_uart();
+    uint64_t rx_irq_delay() const;
+    uint32_t uart_status() const;
+    uint32_t irq_sources() const;
     std::vector<uint32_t> rom;
     std::vector<Instruction> code;
+    uint32_t unused_word;
+    Instruction unused_instruction;
     std::vector<uint8_t> ram, data_ram, scratch_ram;
     SpiLcd *lcd;
-    uint64_t now = 0, spi_end = 0, uart_end = 0;
+    uint64_t now = 0, spi_end = 0, uart_event = 0;
+    uint64_t deadline = UINT64_MAX;
+    uint32_t staged = UINT32_MAX, irq_enable = 0;
+    bool timer_due = false;
     uint8_t spi_control = 0, spi_byte = 0, uart_byte = 0;
-    int queued_uart = -1;
+    bool uart_loading = false;
+    std::deque<uint8_t> tx_queue;
     enum DmaStatus : uint32_t
     {
         Idle = 0,
@@ -224,6 +270,12 @@ class Bus
     bool wall_started = false;
     uint32_t wall_geometry = 0, wall_scale = 0;
     bool texel_error = false;
+    uint64_t rx_next = UINT64_MAX, rx_last = 0;
+    std::string rx_stream;
+    size_t rx_offset = 0;
+    bool rx_bad_stop = false, defer_rx = false;
+    std::deque<uint8_t> rx_queue;
+    uint32_t rx_errors = 0;
 };
 
 struct Cpu
@@ -247,7 +299,8 @@ struct Cpu
     bool active = false, halted = false;
 
   private:
-    const Instruction *execute_step(Bus &bus);
+    template <bool Clocked> uint64_t run_steps(Bus &bus, uint64_t budget);
+    const Instruction *execute_step(Bus &bus, bool clocked);
     void execute(Bus &bus, const Instruction &ins);
     void trap(uint32_t cause, uint32_t value);
     bool take_interrupt(const Bus &bus);

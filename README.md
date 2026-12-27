@@ -6,6 +6,8 @@ RISC-DOOM is a 32-bit CPU and system-on-chip built to run Doom. It has a [five-s
 
 The [Arty A7-100T](docs/architecture/arty-a7-soc.md) played all 5,026 frames of shareware DEMO1 at [42.58 FPS](docs/results/arty.md#demo1-on-2026-12-25) in fast LCD mode, measured over UART. The processor also runs in simulation and maps to ASIC standard cells. Board clocks, pins and memory interfaces live outside the core.
 
+The [NuttX console](firmware/nuttx/README.md) runs in simulation. Start Doom from the shell, play E1M1 with scripted controls and quit back to the prompt. The [headless comparison](docs/results/nuttx.md#headless-demo1-throughput) measures the cost against bare TP1.
+
 ## Quick start
 
 You need Git, CMake 3.28 or newer, Ninja, Clang with C++20, GNU Make, Bison and Python 3. On macOS, install the Xcode Command Line Tools.
@@ -55,6 +57,10 @@ Run each with `cmake --build --preset default --target <name>`. None needs a boa
 | `check-doom-index[-<profile>]` | Indexed game regression for a [local SRAM profile](docs/guides/simulate.md#doom) | Both submodules and the game inputs |
 | `check-arty-a7[-<image>]` | Bring-up checks for a selected image | LLVM and board tools for that image |
 | `check-rd32-interpreter`, `check-firmware`, `check-rtl-firmware` | Focused interpreter or firmware runs | LLVM for firmware |
+| `check-nuttx` | Verify the [NuttX port](firmware/nuttx/README.md), staged sources and configuration | Opt-in download on first use |
+| `check-nuttx-ci` | Run the [NuttX interpreter suite](firmware/nuttx/README.md#ctest) including Doom | Configure with `-DDOOM_CPU_NUTTX_TESTS=ON` |
+| `check-nuttx-doom-walk-rtl` | Play and restart E1M1 through [simulated controls](firmware/nuttx/README.md#game-task) | NuttX and game inputs |
+| `check-nuttx-doom-demo1-rtl` | Measure [headless DEMO1 throughput](firmware/nuttx/README.md#measure-demo1-in-simulation) on NuttX | NuttX and game inputs |
 | `check-arty-ci` | Board logic, memory checks, reset, boot and LCD bars | LLVM and pinned DDR sources |
 | `check-arty-demo1-firmware`, `check-doom-index-rd32imd-tp1` | All DEMO1 frames on the interpreter or 40 indexed frames on RTL | Both submodules and the game inputs |
 

@@ -121,6 +121,43 @@ set_target_properties(
 )
 add_test(NAME display.spi-lcd COMMAND spi-lcd-test)
 
+add_executable(pin-script-test EXCLUDE_FROM_ALL "${CMAKE_CURRENT_LIST_DIR}/software/pin_script.cpp")
+target_link_libraries(pin-script-test PRIVATE rd32-sim-io)
+set_target_properties(
+    pin-script-test
+    PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/targets/pin-script-test"
+)
+add_test(NAME input_levels.script COMMAND pin-script-test)
+
+add_executable(
+    button-stream-test
+    EXCLUDE_FROM_ALL
+    "${CMAKE_CURRENT_LIST_DIR}/software/button_stream.c"
+)
+target_link_libraries(button-stream-test PRIVATE button-stream-native)
+set_target_properties(
+    button-stream-test
+    PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/targets/button-stream-test"
+)
+add_test(NAME input_levels.stream COMMAND button-stream-test)
+
+add_executable(
+    console-drain-test
+    EXCLUDE_FROM_ALL
+    "${CMAKE_CURRENT_LIST_DIR}/software/console_drain.c"
+)
+target_include_directories(
+    console-drain-test
+    PRIVATE
+        "${PROJECT_SOURCE_DIR}/firmware/examples/doomgeneric"
+        "${DOOM_CPU_TEXEL_PIPELINE_V1_REG_DIR}"
+)
+set_target_properties(
+    console-drain-test
+    PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/targets/console-drain-test"
+)
+add_test(NAME display.tp1-drain COMMAND console-drain-test)
+
 foreach(test IN ITEMS samples edges memory fuzz)
     add_executable(
         arty-${test}-test
@@ -209,6 +246,9 @@ add_custom_target(
     USES_TERMINAL
     VERBATIM
 )
+if(TARGET nuttx-test-inputs)
+    add_dependencies(check-project nuttx-test-inputs)
+endif()
 get_property(rtl_proofs GLOBAL PROPERTY DOOM_CPU_RTL_PROOFS)
 add_dependencies(
     check-project
@@ -219,6 +259,8 @@ add_dependencies(
     doom-test-inputs
     doom-poc-test
     spi-lcd-test
+    pin-script-test
+    button-stream-test
     arty-samples-test
     arty-edges-test
     arty-memory-test
@@ -399,7 +441,7 @@ add_test(
     NAME build.test-suites
     COMMAND
         "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_LIST_DIR}/cmake/check_suites.py"
-        "${CMAKE_CTEST_COMMAND}" ${host_labels} ${rtl_labels} ${guest_labels}
+        "${CMAKE_CTEST_COMMAND}" ${host_labels} ${rtl_labels} ${guest_labels} ${nuttx_labels}
 )
 set_property(TEST build.test-suites PROPERTY LABELS "host;rtl-ci;guest-ci")
 
@@ -439,6 +481,9 @@ add_custom_target(
         rd32-interpreter
         rd32-interpreter-test
         spi-lcd-test
+        pin-script-test
+        button-stream-test
+        console-drain-test
         doom-poc-test
         arty-samples-test
         arty-edges-test

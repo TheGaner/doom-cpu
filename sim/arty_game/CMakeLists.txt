@@ -1,5 +1,8 @@
 add_executable(arty_game_sim main.cpp)
 target_link_libraries(arty_game_sim PRIVATE ${model_target})
+if("CACHED_CONSOLE" IN_LIST design_DEFINES)
+    target_compile_definitions(arty_game_sim PRIVATE CACHED_CONSOLE)
+endif()
 target_include_directories(arty_game_sim PRIVATE ../common "${DOOM_CPU_TEXEL_PIPELINE_V1_REG_DIR}")
 set(simulate_lcd 0)
 get_property(tp1_base GLOBAL PROPERTY DOOM_CPU_MMIO.tp1.FIRST)
@@ -32,7 +35,7 @@ target_compile_definitions(
         "DDR_BASE=${ARTY_GAME_DDR_BASE}"
 )
 foreach(parameter IN LISTS design_PARAMETERS)
-    if(parameter MATCHES "^(UART0_BAUD|RESET_PC)=")
+    if(parameter MATCHES "^(UART0_BAUD|RESET_PC|INPUTS_BITS)=")
         target_compile_definitions(arty_game_sim PRIVATE "${parameter}")
     endif()
 endforeach()

@@ -1,0 +1,216 @@
+# RD32I console port
+
+This is a flat NuttX image with built-in applications. The simulated boot ROM loads it into DDR over UART. [Start with the shell](#nuttshell) or [play E1M1](#game-task). Flash boot, separate program loading and Ethernet remain open. Check the [compiler's branch range](../../docs/guides/extend.md#change-the-compiler) before enabling larger libraries.
+
+Run `cmake --build --preset default --target check-nuttx` after configuring the root project. It checks the release and guest ABI and runs the kernel and component tests on the interpreter and cached RTL.
+
+## CTest
+
+The [guest workflow](../../.github/workflows/rtl.yml) caches the verified archives and wheel. Reproduce its NuttX checks locally with
+
+```sh
+cmake --preset default -DDOOM_CPU_NUTTX_TESTS=ON
+cmake --build --preset default --target check-nuttx-ci
+```
+
+This runs the interpreter and port checks (`-L '^nuttx$'`). To include cached RTL (`nuttx-rtl`) and long replays (`nuttx-long`), build `nuttx-test-inputs` and run `ctest --test-dir build -L nuttx --output-on-failure`. CTest prepares the shared game transcript before its readers and serializes writers of the same dialog. The option also adds these tests to `check-project`. Allow about 90 minutes for the long replays alone on the development Mac. Set it back to `OFF` to keep OS downloads out of the default suites.
+
+The [port build](CMakeLists.txt) stages NuttX and builds the release variants. Register [kernel fixtures](../../tests/firmware/NuttX.cmake) and [game checks](../../tests/firmware/NuttXDoom.cmake) with the other firmware tests. Choose the checker explicitly when a stop line alone cannot establish success.
+
+## Boot the kernel in simulation
+
+Use `check-nuttx-boot` for the shortest path through the real `nx_start`. The interpreter starts in DDR. The cached RTL receives the flat image over UART through the ROM loader. The [boot test](../../tests/firmware/nuttx_boot.c) registers a panic notifier on the board initialization thread. The first application writes the release to stdout, sleeps and checks that the kernel clock advanced. These tests use the [output-only console](boards/arty-a7-100t/configs/boot/polled.config).
+
+`check-nuttx-boot-panic` raises a kernel panic during board initialization. After the application wakes, `check-nuttx-boot-task-panic` raises a task assertion and `check-nuttx-boot-fault` triggers a load fault. The boot tests wait for the final kernel notifier or for the real task assertion handler to return before printing the stop line. The [host check](../../tests/firmware/check_nuttx_boot.py) verifies the ELF, loader bounds and full UART transcript, including all registers on each failure path. Every run must preserve both stack guards.
+
+`check-nuttx-boot-signals` [sends two signals between tasks](../../tests/firmware/nuttx_boot-signals.c). A higher-priority sender preempts the first handler to send the second signal. NuttX queues it until the first handler returns. The test checks delivery order, enabled interrupts and signal masks inside both handlers, and restoration of the original mask and `errno`.
+
+`check-nuttx-boot-lifetime` [restarts a task on caller-owned storage](../../tests/firmware/nuttx_boot-lifetime.c), then creates and retires 1,000 tasks and 1,000 detached pthreads. Each task leaves a console file open for teardown. The test checks that the kernel retires each ID, preserves the supplied stack guards and recovers the same free heap after each group. NuttX drains deferred frees during the `mallinfo` walk.
+
+`check-nuttx-boot-preempt` [sweeps timer deadlines](../../tests/firmware/nuttx_boot-preempt.c) while a minimum-stack pthread [holds register values across voluntary switches](../../tests/firmware/nuttx_preempt.S). The timer handler processes elapsed ticks before waking a higher-priority waiter. The waiter checks the saved frame and worker progress before the worker resumes. The test also compares elapsed counter time with kernel ticks after periodic operation resumes.
+
+`check-nuttx-boot-critical` [blocks a waiter inside nested critical sections](../../tests/firmware/nuttx_boot-critical.c). The first timer wakeup waits for the outer interrupt restore. The second arrives while scheduling is locked and switches tasks only after the last unlock. The waiter exits with interrupts masked. Its successor must resume with interrupts enabled.
+
+`check-nuttx-boot-game-clock` tests the [game clock](../examples/doomgeneric/tic_clock.h) in a kernel task. [`console_wait`](../examples/doomgeneric/console_wait.h) sleeps while there is room for a full sleep, then yields to equal-priority tasks near the deadline. Pass its timer sample to `tic_clock_take` until it returns false. Each success gives the inclusive input cutoff for one due tic. The [fixture](../../tests/firmware/nuttx_boot-game-clock.c) checks rounding, rollover, catch-up and wake timing without the game or display.
+
+`check-nuttx-boot-irq-race` [changes the UART receive mask](../../tests/firmware/nuttx_boot-irq-race.c) while the transmit handler disables its own interrupt. The task tries both changes at each of 1,024 instruction offsets. Each pair of bytes must cause exactly one transmit interrupt and leave the timer enabled.
+
+## Controls
+
+Run `check-nuttx-boot-controls` for the [simulated pin test](../../docs/results/nuttx.md#button-sampling). The [controls fragment](boards/arty-a7-100t/configs/boot/controls.config) enables the periodic [board hook](boards/common/buttons.c). It reads the pins once, then timestamps the sample with the free-running timer. Delayed kernel ticks can run back to back.
+
+The [button stream](boards/common/button_stream.h) qualifies each bit independently. Two matching samples at least half a tick apart confirm a change. A return to the held level cancels that candidate. The queue records one complete mask at the actual confirmation time, even when several keys change together.
+
+Use [`rd32_buttons_take`](boards/common/buttons.h) for one record per interrupt guard. After overflow, `BUTTON_RESYNC` delivers the latest confirmed state and its confirmation time. An epoch flush returns the held state and the current time, preserving pending candidates. Both paths discard stale history and count any overflow in `resyncs`. Build `button-stream-test` and run CTest `input_levels.stream` for the [host checks](../../tests/software/button_stream.c).
+
+Sampling starts at boot so a key held at the shell can qualify before launch. [`console_buttons_start`](../examples/doomgeneric/console_buttons.h) records the counter after flushing input from before play. When the game owner exits, even during startup, `rd32_buttons_stop` disables sampling until reboot. If play began, `console_buttons_finish` then counts any pending overflow. Deterministic play requires zero losses across the whole session, including level loads. The [native level test](../../tests/software/doom_levels.c) checks both boundaries.
+
+## NuttShell
+
+Build `nuttx-nsh` for a flat image with the release's `nsh_main` as the initial task. The three [shell checks](../../tests/firmware/check_nuttx_nsh.py) below share one guest. Cached RTL uploads `build/targets/nuttx-nsh/nuttx-nsh.bin` through the [simulated ROM](../../docs/results/nuttx.md#nuttshell).
+
+```sh
+cmake --build --preset default --target check-nuttx-nsh check-nuttx-nsh-writers check-nuttx-nsh-reset
+```
+
+These check interactive commands, termination during output and [reset during a foreground command](../../docs/guides/simulate.md). The interpreter runs the reset case uninterrupted to show what the pending input would have done.
+
+`check-nuttx-nsh-stack` links a [separate test guest](../../tests/firmware/nuttx_nsh-stack.c) that replaces `uptime` with a stack report. It runs `help -v` directly and in a child shell, then checks both [stack measurements](../../docs/results/nuttx.md#shell-stack-use) against the space available after TLS and arguments.
+
+`check-nuttx-nsh-assert` links a [diagnostic guest](../../tests/firmware/nuttx_nsh-assert.c) in which `sh -c "sleep 1"` deliberately triggers an assertion in the child shell. When the parent prompt returns, run `echo $?` for the exit status and `dmesg` for the source location and task name. The ordinary guest keeps the release's `sleep` command.
+
+An assertion in the shell itself loses the prompt. Its saved PC can be inside `_assert`. A bad load or illegal instruction stops the whole system, even in a child. Both require a reset, which clears the RAM log. Save the UART output and the matching ELF first.
+
+For a trap, search for the printed PC followed by `:` in `build/toolchain/llvm/bin/llvm-objdump -dt build/targets/nuttx-nsh/nuttx-nsh.elf | less`. Use the ELF for the guest you ran. Match the enclosing symbol and instruction to the source under `tests/firmware` or the staged tree named in `build/targets/nuttx-arty-a7-100t-boot/source.txt`. For example, the [boot fault](../../tests/firmware/nuttx_boot.c) traps at the load under `bad_load`, also named `task_action` in the symbol table. The ELF lacks line tables, so optimized C can be ambiguous.
+
+The [shell profile](boards/arty-a7-100t/configs/boot/nsh.config) uses the serial console below. Wait for `nsh> ` before typing. Use `help` to list commands, `uname -srm` to check the release and `dmesg` to read the RAM log. The terminal echoes input. Readline handles erase and backspace. The [line adapter](apps/console_line.c) rejects the entire command if it cannot fit with its newline and terminator. It builds under the release's `apps/external` hook and links only into the shell.
+
+Run `sleep 30 &` to start a background task. If the shell prints `sh [2:100]`, the PID is 2 and the priority is 100. Use that PID in `kill -0 2` to check the task, then `kill 2` to stop it. Use `echo $?` immediately after a command to see its status. Each command accepts seven words including its name. End a background command with `&`. When you separate commands with `;`, a failed command skips the rest of that line.
+
+**Keep the printed PID.** A foreground command can replace `$!` with the shell's own PID. Then `kill $!` has the same effect as `kill 1`. You lose the prompt until reset. Prefer normal completion when possible. A killed task can [leave heap allocated](../../docs/results/nuttx.md#nuttshell).
+
+A `kill` queued with launch can report success before the task installs its signal handlers, so check the printed PID with `kill -0` and repeat the stop request if it is still running.
+
+The [shell exit wrapper](apps/console_session.c) handles return, `exit` and termination by signal. If the task died waiting for space in the transmit ring, the [serial driver](boards/common/serial.c) resumes the transmitter and releases only that task's locks. Direct deletion of another task would bypass this wrapper. The shell uses signals and the game has no sibling threads.
+
+Build all NuttX code with the [port flags](arch/rd32i/src/cmake/platform.cmake). Plain `char` is unsigned throughout the OS and Apps so the release's readline can promote `0xff` to `int` without confusing it with EOF. The game and its native live reference use the same unsigned convention to keep byte handling consistent. The bare-metal compiler default remains signed.
+
+### Game task
+
+Build `nuttx-doom` for the headless console or `nuttx-doom-lcd` for the simulated LCD. Both [images](../examples/doomgeneric/NuttX.cmake) combine NSH, the TP1 renderer and the pinned shareware IWAD. The port exports its public headers and ABI in `application.rsp`. NuttX supplies startup, libc and the scheduler. The [console adapter](../examples/doomgeneric/console_platform.c) uses one game clock for command cutoffs and waits for TP1 at each draw.
+
+At the prompt, run `doom` for E1M1. Use New Game to restart before quitting. Quit returns to the shell. Reload the image to launch again. Neither image supports saving games.
+
+Run `check-nuttx-doom-rtl` or `check-nuttx-doom-lcd-rtl` to include the corresponding `-handoff` check. Each uses the real game image and the test preload ROM. It pastes 80 bytes immediately, runs the full shell script and [tests the startup size limit](../../tests/firmware/check_nuttx_limit.py). The headless target also runs `check-nuttx-doom-setup`. It checks serial traffic during initialization, [cancellation](../../tests/firmware/check_nuttx_setup.py) before, during and after it, and rejection of uninitialized game memory.
+
+The [LCD adapter](../examples/doomgeneric/console_display.c) requests a fast classic snapshot only when the panel is idle. A busy PRESENT would stall interrupt service. The game keeps processing controls and drawing during panel startup and scanout. Each snapshot retains its own palette. After Quit the backlight stays on with the last picture.
+
+Run `check-nuttx-doom-lcd-rtl` to take a health bonus and quit on cached RTL with DDR preloaded. The [checker](../../tests/firmware/check_nuttx_lcd.py) compares headless and LCD game state against native Doom, then checks each completed SPI transfer against the draw that requested it. Find traces in `build/targets/nuttx-doom-lcd/pickup/` and [results here](../../docs/results/nuttx.md#lcd-pickup).
+
+Use `check-nuttx-doom-lcd-upload-rtl` for the slower end-to-end test. It sends the LCD game and IWAD through the [ROM loader](../../docs/guides/simulate.md#cached-console) over simulated UART, checks DDR readback and repeats the pickup and shell checks on the uninstrumented game. Traces go under `build/targets/nuttx-doom-lcd/upload/`.
+
+Run `check-nuttx-doom-lcd-kill-rtl` to interrupt display startup and play from NSH. The [test](../../tests/firmware/check_nuttx_lcd_kill.py) checks when the shell answers and how the panel finishes an accepted snapshot independently. Only the case before the first snapshot uses a [test link](../../tests/firmware/nuttx_doom-cancel.c) that yields before the draw. The normal game first yields after it. See the [phase results](../../docs/results/nuttx.md#lcd-cancellation) and traces in `build/targets/nuttx-doom-lcd/kill/`.
+
+Run `cmake --build --preset default --target check-nuttx-doom` for the [interpreter test](../../tests/firmware/check_nuttx_doom.py). It checks the linked IWAD, rejects extra arguments, drives the menu through simulated control pins and verifies shell recovery. The final graphics SRAM snapshot must match the native Quit prompt. This test is separate from `check-nuttx` so kernel tests need no game data. See the [simulation results](../../docs/results/nuttx.md#headless-e1m1).
+
+The test also launches `doom &` and terminates it with `kill` during startup and during play. A [test-only link](../../tests/firmware/nuttx_doom-error.c) triggers engine errors in both phases using keys held at the shell. During play it delays the first command past its deadline so the RTL test can check that the game still yields to the shell. The interpreter watches `playing` to distinguish phases and repeats each script to check that pin reads cease at release. Find each dialogue, pin script and trace under `build/targets/nuttx-doom/`.
+
+Run `check-nuttx-doom-rtl` to repeat the interpreter sessions on the cached headless SoC with [DDR preloaded](../../docs/guides/simulate.md#cached-console). The [RTL checker](../../tests/firmware/check_nuttx_doom_rtl.py) compares UART bytes, bounds receive service gaps and checks scheduling, Quit delay and cleanup. It repeats Menu Quit with a second launch during play. Both runs must consume inputs on the expected tics, complete a TP1 fence before each draw returns and match every native picture, including those after the refusal. Traces go under `build/targets/nuttx-doom/rtl/`.
+
+Run `check-nuttx-doom-walk` for movement, firing, pause and menu controls on the interpreter. A [test link](../../tests/firmware/nuttx_doom-walk.c) records game state after each draw and reports it with the input loss and dropped tic counters at Quit. The [checker](../../tests/firmware/check_nuttx_walk.py) derives commands from simulated pin reads and compares the states with native Doom. `check-nuttx-doom-walk-rtl` adds cached runs of both the test link and the unmodified game and checks every picture.
+
+Both targets also [reload E1M1 twice](../../tests/firmware/nuttx_restart.py) and check which buttons survive each input reset. On cached RTL a shared script starts a Use tap before the first load and confirms both transitions during it. A second script shifts the launch against the timer with leading spaces at the shell so all four samples fit inside the load. Both must discard the tap. The second load tests a Right release across the reset. Find the traces in `walk/` and `restart/` under `build/targets/nuttx-doom/`.
+
+Run `check-nuttx-game-config` to build the shell libraries with controls and check the resolved settings. The [game fragment](boards/arty-a7-100t/configs/boot/game.config) adds NuttX math support for `fabs` and FILE streams for standard I/O. It keeps the small shell's [floating-point parser settings](../../docs/guides/extend.md#change-the-compiler). Only this configuration enables BSD components and selects NuttX's faster Newlib string routines for both kernel and application.
+
+Run `check-nuttx-game-memory` and `check-nuttx-game-strings` on the interpreter and cached RTL. Both run before the scheduler starts and need no game data. The [memory test](../../tests/firmware/nuttx_game-memory.c) checks copy, fill and comparison through 64 bytes. The [string test](../../tests/firmware/nuttx_game-strings.c) checks length, search, comparison, copy and concatenation with high bytes, truncation and padding. Both cover every alignment modulo four and check guard bytes.
+
+The [external application](apps/CMakeLists.txt) registers `doom` with the shell. The [spawn hook](apps/game_stack.c) claims the stack at the bottom of scratch before NuttX writes any task state. A failed spawn returns the claim. After a successful spawn the stack belongs to that task until reboot. Invalid and duplicate invocations get independent heap stacks, and the engine refuses to start there.
+
+The owner [initializes engine globals](apps/game_memory.c) with interrupts enabled. The [build check](check_deferred.py) permits only [`doom_run` and `doom_release`](apps/game.h) across this boundary. Keep the shell and game at the same FIFO priority. The game must yield or block to let the shell run.
+
+On exit, the owner stops input. Until initialization finishes it must leave the engine untouched. Once ready, it also [polls TP1 status](../examples/doomgeneric/console_display.c) for at most one game tic. The ordered read follows posted writes. Cleanup must work during a signal or engine error, so it uses the hardware counter and never sleeps or prints. A timeout or TP1 error turns an otherwise successful exit into failure. The shell remains usable. Reboot before reusing graphics memory.
+
+After cleanup the owner checks a guard immediately above TLS and arguments. Damage writes `Doom stack overflow` to the RAM log and prevents a successful exit. A store just below scratch traps immediately. The guard detects writes to those words and cannot catch every overflow.
+
+Run `check-nuttx-nsh-game` for the [small shell fixture](../../tests/firmware/nuttx_nsh-game.c). Append `-return` or `-error` for failed return or explicit exit, and `-startup` or `-playing` to send a signal. Use `-retry` to launch after a usage error and failed spawn, or `-missing` to omit the stack assignment. Use `-guard` and `-guard-high` to corrupt opposite ends of the guard, and `-deep` for a store below scratch. The [checker](../../tests/firmware/check_nuttx_nsh.py) verifies terminal output and the cached RTL execution path.
+
+### Measure DEMO1 in simulation
+
+With the [Doom inputs](../../docs/guides/simulate.md#doom) installed, run the two headless simulations separately. Replace `full` with `short` for the bare opening and use `check-nuttx-doom-demo1-short-rtl` for the NuttX opening.
+
+```sh
+cmake --build --preset default --target profile-arty-demo1-tp1-full
+cmake --build --preset default --target check-nuttx-doom-demo1-rtl
+```
+
+The NuttX test preloads DDR, starts NSH and sends `doom` over the simulated UART. The [test link](../../tests/firmware/nuttx_doom-demo1.c) advances Doom time one command at a time. The scheduler clock, input sampling and TP1 run normally. The full test also checks the exit status, RAM log and return to NSH.
+
+The [checker](../../tests/firmware/check_nuttx_demo1.py) compares the indexed framebuffer with the pinned native stream when the TP1 fence returns in `DG_DrawFrame`. It excludes startup and the first draw from timing. Find the UART, event trace and per-frame counters under `build/targets/nuttx-doom/demo1/`. The [results](../../docs/results/nuttx.md#headless-demo1-throughput) measure unpaced rendering. Live play uses a separate game clock and can skip display transfers.
+
+## Serial console
+
+Run `check-nuttx-serial` for the [interrupt-driven profile](boards/arty-a7-100t/configs/boot/serial.config). The ROM owns the UART until it acknowledges `G`. Once startup has initialized RAM, the [board](boards/arty-a7-100t/initialize.c) seeds the receive ring with bytes already in the FIFO. Only the [lower half](boards/common/serial.c) owns the ring at this point. Once the kernel is running, the board registers `/dev/console` and drains any further arrivals through the serial upper half before idle opens stdio. Syslog goes to `/dev/kmsg` in RAM.
+
+The [guest](../../tests/firmware/nuttx_serial.c) reads a line sent at handoff, prompts, reads another line and checks the RAM log. The [host](../../tests/firmware/check_nuttx_serial.py) verifies the complete echo and compares the transmitted bytes with FIFO arrivals and reads in cached RTL. `TIOCGICOUNT` distinguishes software ring drops from hardware overrun and framing flags. A sticky flag can represent several faults.
+
+`check-nuttx-serial-errors` sends a bad stop bit, then overfills the hardware FIFO with only the RX interrupt masked. The [task](../../tests/firmware/nuttx_serial-errors.c) checks that the error handler cleared each flag before `TIOCGICOUNT` can clear it by polling. It verifies retained bytes, fault counts and recovery. A second bad frame arrives while a higher-priority task waits in `read`. The same read must return the next good byte without a retry.
+
+`check-nuttx-serial-large` repeats the same 80-byte handoff with 16 KiB more BSS to clear. Retest this boundary when the guest grows. Input that arrives while startup initializes memory still depends on the hardware FIFO. For each continuous burst the [checker](../../tests/firmware/nuttx_serial_deadline.py) bounds both the gap between reads and the time left waiting after the receive interrupt asserts. Raising the trigger reduces the space left for arrivals during service.
+
+Use `tcgetattr` before changing console settings. The UART reports its fixed 8N1 format and baud rate. Hardware changes return `EINVAL`. The NuttX upper half handles echo, line editing, `VMIN` and `VTIME`. A raw read waiting on an empty ring can request a batch. If data is already available, handle short reads.
+
+`check-nuttx-serial-registration` forces `uart_register` to fail. The board must report the failure through the polled UART before any task uses the console.
+
+The [UART](../../rtl/peripherals/uart/README.md) interrupts when its transmit queue needs refilling. The driver writes while there is space and reports empty only after the last stop bit. Drain the console before handing it off or resetting it.
+
+`check-nuttx-serial-driver` [fails each IRQ attachment](../../tests/firmware/nuttx_serial-driver.c), retries the first open and exercises the last close before idle takes its permanent reference. It polls `txempty` directly after one byte, two bytes and a full queue because `tcdrain` can sleep past an early result. Cached RTL compares both paths with [stop bits observed on TX](../../docs/guides/simulate.md). A longer write must also refill the FIFO from an interrupt during `tcdrain`. The upper half sleeps between polls, so the caller may resume on the second tick after the final stop bit.
+
+`check-nuttx-serial-ring` [holds the reader](../../tests/firmware/nuttx_serial-ring.c) while interrupts fill the receive ring. It verifies a full ring, counts excess bytes discarded across wrap, and checks the next read. The trace must show receive service during a log write whose contents are read back from RAM.
+
+The [serial interrupt handler](boards/common/serial.c) limits queued transfers per trap and checks for an enabled, pending tick during service. The remaining queue can interrupt again after return. Refusing one transfer ends the upper-half loop. The driver test also writes from the receive callback at that boundary to check that a polled interrupt writer can still make progress. Such synchronous writes can delay the timer. Keep logs in RAM.
+
+`check-nuttx-serial-deadline` [masks one serial source](../../tests/firmware/nuttx_serial-deadline.c) to fill its queue, displaces both caches and releases the source at different offsets before the next tick. The [RTL check](../../tests/firmware/nuttx_serial_deadline.py) requires a blocked task to wake and measures from each actual deadline to the first COUNT high read. The active RX service check starts at release in this deliberate backlog test.
+
+`check-nuttx-serial-load` sends, receives and exchanges 4 KiB through the [real serial driver](boards/common/serial.c). The [guest](../../tests/firmware/nuttx_serial-load.c) checks each received byte and reports short reads and drops. The [checker](../../tests/firmware/nuttx_serial_load.py) compares pin traffic with the application report, measures low-priority task progress and flags tick delays. See the [simulation results](../../docs/results/nuttx.md#serial-throughput).
+
+## Scheduler timing
+
+Use the [simulation results](../../docs/results/nuttx.md) for measured costs. The [checker](../../tests/firmware/nuttx_timing.py) saves raw events and sample tables beside each guest image. Only cached RTL supplies clocks.
+
+- `check-nuttx-boot-handoff` [wakes a higher-priority waiter](../../tests/firmware/nuttx_boot-handoff.c) with warm caches, then displaces the data cache, the instruction cache and both. `handoffs.csv` separates the switch from scheduler and semaphore work.
+- `check-nuttx-boot-idle` [runs identical work](../../tests/firmware/nuttx_boot-idle.c) with the periodic timer masked and enabled. The [latency check](../../tests/firmware/nuttx_latency.py) verifies equal foreground instruction counts and writes `ticks.csv` with the deadline, interrupted instruction, handler timing and return for each tick.
+- `check-nuttx-boot-load` [moves the deadline across TP1 column bursts](../../tests/firmware/nuttx_boot-load.c) during DDR traffic. It compares regular waits for idle with one long burst that stalls a STATUS read. It also checks latency during cached reads and streaming writes.
+
+## Component tests
+
+- [Delay](../../tests/firmware/nuttx_delay.S) measures the NuttX board driver against the hardware counter.
+- [Startup](../../tests/firmware/nuttx_start.S) substitutes a test for `nx_start`, dirties memory and enters startup again.
+- [Early fault](../../tests/firmware/nuttx_fault.S) requires both simulators to report a halt. The interpreter also checks the original fault cause and address.
+- [Early serial](../../tests/firmware/nuttx_uart.S) checks the exact output of single-byte and bounded string writes. The [driver](boards/common/uart.c) uses the UART's blocking byte store before the scheduler or interrupts are available.
+- The [stack test](../../tests/firmware/nuttx_stack.c) links the release's TLS and argument setup routines. It wraps `nx_start` and substitutes a test allocator to check stack ownership, bounds and restart.
+- The [diagnostic snapshot](../../tests/firmware/nuttx_snapshot.S) checks every register, the return PC and the interrupt mask saved by `up_saveusercontext` with interrupts enabled and disabled.
+- The [register dump](../../tests/firmware/nuttx_registers.S) sends a known frame through the low console. The [output check](../../tests/firmware/check_nuttx_registers.py) verifies every field, including the saved stack pointer used by the scheduler's overflow check.
+- The [trap test](../../tests/firmware/nuttx_trap.S) substitutes an assembly dispatcher to check every saved and restored register, both mask states and the stack selected for dispatch.
+- The [IRQ test](../../tests/firmware/nuttx_irq.c) starts with an armed deadline, checks mask changes and receives consecutive timer and UART transmit interrupts through the installed vector. Its dispatcher substitutes for the scheduler.
+- The [dispatch test](../../tests/firmware/nuttx_dispatch.c) controls the ready list and substitutes the IRQ callback and panic hooks. It checks stale interrupts, an unchanged selection, a wakeup inside an IRQ and voluntary switches between scratch and DDR using the NuttX scheduler's context accounting.
+- The [exit test](../../tests/firmware/nuttx_exit.c) replaces task teardown with a routine that overwrites the retiring stack and task record. It checks two suspended frames before resumption and verifies that both surviving tasks run.
+- The [signal test](../../tests/firmware/nuttx_signal.c) substitutes a delivery callback. It covers an interrupted task and a suspended task, a switch during delivery, a second queued action and resumption with the original interrupt mask.
+- The [trap rejection tests](../../tests/firmware/nuttx_reject.c) cover invalid requests on both task and interrupt stacks, stack bounds, a missing resume frame and bad loads in a task and during teardown. Each image triggers one fault. The [UART check](../../tests/firmware/check_nuttx_reject.py) compares the entire report with the expected cause, value and PC from the linked image. Run this group with `check-nuttx-reject`.
+
+## Configuration and memory
+
+The [boot profile](boards/arty-a7-100t/configs/boot/defconfig) uses integer arithmetic. The pinned freestanding toolchain supplies no math library, so this profile omits libm and conversions such as `strtold`.
+
+The boot build adds [diagnostics](boards/arty-a7-100t/configs/boot/diagnostics.config) for assertions, source locations and outgoing stack checks. The stack test uses a separate `nuttx-configure-release` build without that fragment. This lets it check the `-ENOMEM` return for oversized arguments, where NuttX would otherwise assert first. Both builds use the same staged sources and separate Ninja directories.
+
+The loader places code in DDR. The [SoC map](../../cmake/designs/ArtyGameMap.cmake) supplies the executable window (`ROM0`) as NuttX primary RAM. The generated `memory.ld` describes that window, writable DDR (`SRAM`) and on-chip scratch (`STACK`). A change to any region selects a new build directory. Hardware permits writes to the code window.
+
+The [entry point](arch/rd32i/src/start.S) masks interrupts and installs an early fault vector. It copies initialized data and clears BSS before entering `nx_start`, skipping the prefixes reserved for `*.deferred.o`. This lets the board drain the UART before the receive FIFO fills. The game link budgets entry, stack painting and early data against the FIFO depth and bit period. Until the kernel installs its handler, the vector triggers a nested fault to halt the CPU with the original trap registers intact.
+
+The [linker script](arch/rd32i/src/boot.ld) reserves the idle stack at the top of scratch and the interrupt stack below it. A full frame separates the two so that a trap near the idle limit cannot put saved registers inside the handler's stack. A 16-byte guard sits below the interrupt stack. Startup fills both stacks and guards with `0xdeadbeef` before using the stack. The [heap](arch/rd32i/src/heap.c) gets the remaining writable DDR after BSS.
+
+[Trap entry](arch/rd32i/src/trap.S) saves the frame on the interrupted stack and passes its address, cause and value to `rd32_dispatch` with interrupts masked. Dispatch starts at the interrupt stack top unless the original SP was already on that stack, including its top. In that case it runs below the saved frame to preserve live calls. The returned frame chooses the registers, PC and interrupt mask restored by the return path.
+
+The [dispatcher](arch/rd32i/src/dispatch.c) publishes the interrupted frame while it handles an IRQ. A handler can change the ready list. The new head runs on trap return. Outside a handler, a voluntary switch traps at a single write to the read-only cause register. Only a matching instruction, PC and request advance past that word. Other faults report the original cause, value and PC before calling NuttX panic handling.
+
+[Task exit](arch/rd32i/src/exit.S) masks interrupts and moves to scratch before `nxtask_exit` can release the current stack. Teardown runs outside interrupt context. Its final ready-list head becomes the running task before the restore request. The dispatcher discards the temporary frame on scratch and resumes the new task's saved frame.
+
+For [deferred signals](arch/rd32i/src/signal.c), the recipient resumes in a trampoline below its saved frame. It [must have space for one more frame](../../tests/firmware/nuttx_signal-bounds.c) before any stack write. The trampoline enables interrupts for the callback, then masks them to recheck the queue. Signal return uses the same restore path as exit to resume the original frame. The kernel handles a self-signal in thread context directly.
+
+[Thread stacks](arch/rd32i/src/stack.c) grow down. Thread-local storage (TLS) starts at the allocation address, followed by the argument vector. Caller-supplied stacks must be aligned. A bottom allocation must leave at least the execution space of a minimum-sized pthread after TLS. [Restart](arch/rd32i/src/context.c) rebuilds the saved registers at the top, preserving TLS and arguments.
+
+- `nuttx-inputs` checks the [pinned downloads](Inputs.cmake) on every invocation. It reuses cached files offline and refuses a bad digest. The Kconfig commands import directly from the verified wheel with Python site packages disabled.
+- `nuttx-stage` extracts the [release pair](Release.cmake) under `build/targets/nuttx-arty-a7-100t-boot/`. Its `source.txt` points to the active source tree. A pin or patch change selects a separate tree. Port edits reuse it. Removed port files move to `retired-*` beside `src`. After an interruption, rerun the same command to finish the update. Unexpected changes stop the build.
+- `nuttx-configure` selects the cached console ISA and configures the real OS and Apps with the project LLVM. Unset shell overrides for compiler flags, include paths and library paths before running it. The release's own `mkversion` reads its archived `.version`. The boot profile excludes the build timestamp. `build.txt` points to the selected Ninja directory. Changes to the [configuration script](configure.py), port file list, Kconfig, defconfig or CMake inputs select a fresh configuration. Ordinary C and assembly edits keep the same one.
+- `check-nuttx` compares the staged files and links against both archives. It tests interrupted updates, checks architecture defaults independently with an empty Apps menu and rejects shifted or malformed patch hunks. The [ABI test](../../tests/firmware/nuttx_abi.c) uses the full build's flags to check integer types, limits and format strings.
+
+Keep architecture support in [arch/rd32i](arch/rd32i/) and board choices in [boards/arty-a7-100t](boards/arty-a7-100t/). The [registration patch](patches/0001-rd32i.patch) only inserts lines into the staged OS `arch/Kconfig`. The custom board lives outside the OS tree. The [cached console](../../docs/guides/simulate.md#cached-console) provides the simulated hardware.
+
+The SoC map generates the interrupt numbers and masks in `generated/rd32_soc.h`. An IRQ number is the bit index. Use the mask for register access. The [saved context](arch/rd32i/include/irq.h) uses the [two-stack regression](../../tests/firmware/arty_console_switch.S) layout. The [mask functions](arch/rd32i/src/control.S) return the previous enable bit on save or enable. Restore that value when leaving a nested critical section.
+
+The [interrupt controller](boards/common/irq_controller.c) masks every source and installs the trap vector before enabling global interrupts. Changes to one source preserve the other sources and the caller's global mask. The lowest enabled pending line has priority. A negative result means the interrupt has cleared. A level still asserted on return triggers another trap.
+
+The [Arty board](boards/arty-a7-100t/Kconfig) selects a [counter-based delay](boards/common/irq_timer.c). It reads the free-running timer on either side of a low-word sample to detect rollover. Delays use the generated timer frequency and leave the scheduler compare register alone.
+
+The [scheduler tick](boards/common/tick.c) advances from the previous deadline and retains fractional timer counts. A delayed interrupt reports each tick due at entry. The [tick test](../../tests/firmware/nuttx_tick.c) masks interrupts across two deadlines and checks the third against the original schedule. It counts calls in place of the scheduler.

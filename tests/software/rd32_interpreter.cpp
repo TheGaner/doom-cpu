@@ -1,4 +1,5 @@
 #include "../rtl/peripheral_test.h"
+#include "console_regs.h"
 #include "profiles.h"
 #include <algorithm>
 #include <cstdio>
@@ -76,7 +77,8 @@ bool unmapped(const rd::Profile &p, uint32_t address)
     return !p.rom.contains(address) && !p.ram.contains(address) &&
            !p.data.contains(address) && !p.uart.contains(address) &&
            !p.spi.contains(address) && !p.dma.contains(address) &&
-           !p.texel.contains(address);
+           !p.texel.contains(address) && !p.scratch.contains(address) &&
+           !p.timer.contains(address) && !p.inputs.contains(address);
 }
 
 void arithmetic(const rd::Profile &p)
@@ -529,7 +531,8 @@ void devices(const rd::Profile &p)
     check(bus.load(dma + 12, 4) == 0 && !bus.interrupt_pending(),
           "DMA acknowledgement clears error using command low byte");
     check(start(last, p.spi.base, 1, 3) == 4, "misaligned pair swap");
-    check(start(last, p.uart.base + 4, 1, 1) == 4, "invalid destination");
+    check(start(last, p.uart.base + IRQ_UART_STATUS, 1, 1) == 4,
+          "invalid destination");
     check(start(0, 0, 0, 5) == 4 && start(0, 0, 0, 1) == 2,
           "empty DMA descriptor");
     bus.store(dma, 4, 0x65432100);
@@ -902,6 +905,409 @@ void poll_equivalence(const rd::Profile &p, unsigned count, unsigned budget,
           "polling with IRQ enabled enters and returns from the DMA handler");
 }
 
+void input_register(rd::Window inputs, rd::Window timer)
+{
+    rd::Profile p{};
+    p.inputs = inputs;
+    p.timer = timer;
+    p.spi = {0x100, 16};
+    p.half_period = 1u << 28;
+    rd::Bus bus(p, {});
+    const auto base = inputs.base;
+    check(inputs.size == 4 && bus.load(base, 4) == 0, "input reset");
+    bus.watch_begin = base;
+    bus.watch_end = base + inputs.size;
+    for (unsigned width : {1u, 2u, 4u})
+        for (unsigned offset = 0; offset < 4; offset += width)
+        {
+            check(!bus.store(base + offset, width, 0) && !bus.watch_hit,
+                  "input store committed");
+            if (width < 4)
+                check(!bus.load(base + offset, width), "partial input read");
+        }
+    // Match input_phase.sv. Bit 8 is held from reset and the low byte
+    // identifies each rising edge. COUNT measures completed edges.
+    bus.input_pins = [](uint64_t edge) -> uint32_t
+    {
+        if (edge == (1ull << 32) + 9)
+            return 0x155;
+        return edge < 10 ? 0xffffff00u | (edge & 0xff) : 0u;
+    };
+    for (uint32_t count = 0; count < 10; ++count)
+    {
+        const uint32_t expected = count < 2 ? 0 : 0x100 | (count - 1);
+        check(bus.load(timer.base, 4) == count && bus.load(base, 4) == expected,
+              "input phase relative to COUNT");
+        bus.tick();
+    }
+    check(bus.store(p.spi.base, 1, 0) && bus.store(p.spi.base, 1, 0) &&
+              bus.load(base, 4) == 0x155,
+          "input sampling across a blocking device and clock rollover");
+    bus.tick();
+    check(bus.load(base, 4) == 0, "one-edge input pulse did not end");
+}
+
+void timer_registers(rd::Window timer)
+{
+    rd::Profile p{};
+    p.timer = timer;
+    p.rom = {0, 8};
+    p.spi = {0x100, 16};
+    p.half_period = 1u << 28; // One blocked byte advances exactly 2^32 ticks.
+    const auto t = timer.base;
+    rd::Bus bus(p, {0x0f, 0x2013}); // jal r0, 0 and tret
+    rd::Cpu cpu(0);
+    cpu.csr[rd::Cpu::TrapVector] = 4;
+    cpu.csr[rd::Cpu::InterruptEnable] = 1;
+    check(bus.load(t, 4) == 0 && bus.load(t + 4, 4) == 0 &&
+              bus.load(t + 16, 4) == 0 && bus.load(t + 20, 4) == 0,
+          "timer reset");
+    bus.watch_begin = t;
+    bus.watch_end = t + timer.size;
+    check(!bus.store(t, 4, 1) && !bus.store(t + 12, 2, 1) &&
+              !bus.store(t + 24, 4, 1) && !bus.watch_hit && !bus.load(t, 1) &&
+              !bus.load(t + 12, 4),
+          "illegal timer accesses");
+    bus.watch_end = 0;
+    check(bus.store(t + 8, 4, 5) && bus.store(t + 12, 4, 0) &&
+              bus.store(t + 8, 4, 0),
+          "timer stage and commit");
+    check(cpu.run(bus, 5) == 5 && bus.load(t, 4) == 5 &&
+              bus.load(t + 16, 4) == 0,
+          "idle clock or uncommitted low half changed the deadline");
+    cpu.step(bus);
+    check(bus.load(t + 16, 4) == 1 && !bus.interrupt_pending() &&
+              bus.store(t + 20, 4, UINT32_MAX) && bus.load(t + 20, 4) == 15 &&
+              bus.interrupt_pending(),
+          "raw pending and masked delivery");
+    cpu.step(bus);
+    check(cpu.active && cpu.pc == 4 && cpu.csr[rd::Cpu::TrapPc] == 0 &&
+              cpu.csr[rd::Cpu::TrapCause] == 0x8000000bu,
+          "idle spin loop did not take the timer interrupt");
+    check(bus.store(t + 12, 4, 1) && !bus.interrupt_pending(),
+          "high half acknowledges old interrupt");
+    cpu.step(bus);
+    check(!cpu.active && cpu.pc == 0 && !bus.interrupt_pending(),
+          "high deadline truncated on return");
+    check(bus.store(p.spi.base, 1, 0) && bus.store(p.spi.base, 1, 0) &&
+              bus.load(t, 4) == 8 && bus.load(t + 4, 4) == 1 &&
+              bus.interrupt_pending(),
+          "deadline across blocking I/O and COUNT rollover");
+    check(bus.store(t + 12, 4, 0) && !bus.interrupt_pending(),
+          "past deadline fires only on the next tick");
+    cpu.step(bus);
+    check(cpu.active && bus.interrupt_pending(), "past deadline lost");
+}
+
+void uart_arrivals(rd::Window timer)
+{
+    rd::Profile p{};
+    p.timer = timer;
+    p.uart = {0x100, 8};
+    p.clocks_per_bit = 4;
+    p.uart_rx_depth = 2;
+    p.spi = {0x200, 16};
+    p.half_period = 6;
+    rd::Bus bus(p, {});
+    const auto data = p.uart.base, status = data + IRQ_UART_STATUS;
+    const auto pending = timer.base + 16;
+    check(bus.load(pending, 4) == 4 && !bus.interrupt_pending(),
+          "idle TX must be visible but masked");
+    bus.store(timer.base + 20, 4, 2);
+    bus.schedule_uart("A", 1);
+    bus.begin_cpu_step();
+    check(bus.load(data, 1) == 0, "empty read consumed arriving byte");
+    bus.end_cpu_step();
+    check(bus.load(pending, 4) == 6 && bus.interrupt_pending(),
+          "RX level missing");
+    bus.schedule_uart("B", 1);
+    bus.tick();
+    bus.schedule_uart("C", 1);
+    bus.begin_cpu_step();
+    check(bus.load(data, 1) == 'A', "coincident read changed the oldest byte");
+    bus.end_cpu_step();
+    check(bus.load(status, 1) == (IRQ_UART_TX_READY | IRQ_UART_RX_VALID),
+          "full pop and arrival lost a byte");
+    bus.store(timer.base + 20, 4, 8);
+    bus.schedule_uart("D", 1);
+    bus.begin_cpu_step();
+    bus.store(status, 1, IRQ_UART_OVERRUN);
+    bus.end_cpu_step();
+    check(bus.load(status, 4) ==
+                  (IRQ_UART_TX_READY | IRQ_UART_RX_VALID | IRQ_UART_OVERRUN) &&
+              bus.load(pending, 4) == 14 && bus.interrupt_pending(),
+          "overrun lost to concurrent clear");
+    bus.schedule_uart("?", 1, true);
+    bus.begin_cpu_step();
+    bus.store(status, 1, IRQ_UART_FRAMING);
+    bus.end_cpu_step();
+    bus.store(status + 1, 1, IRQ_UART_OVERRUN | IRQ_UART_FRAMING);
+    check(bus.load(status, 1) == (IRQ_UART_TX_READY | IRQ_UART_RX_VALID |
+                                  IRQ_UART_OVERRUN | IRQ_UART_FRAMING),
+          "framing or inactive clear lane");
+    bus.store(status, 1, IRQ_UART_OVERRUN);
+    check(bus.load(status, 1) ==
+                  (IRQ_UART_TX_READY | IRQ_UART_RX_VALID | IRQ_UART_FRAMING) &&
+              bus.interrupt_pending(),
+          "clearing overrun also cleared framing");
+    bus.store(status, 4, IRQ_UART_FRAMING);
+    check(!bus.interrupt_pending() && bus.load(data, 1) == 'B' &&
+              bus.load(data, 1) == 'C' && bus.load(pending, 4) == 4,
+          "queue order after an error");
+    // The last of three arrivals coincides with the end of a 96-tick
+    // blocked SPI write. The direct bus call must complete that edge.
+    bus.schedule_uart("XYZ", 16);
+    bus.store(p.spi.base, 1, 0);
+    bus.store(p.spi.base, 1, 0);
+    check(!bus.receiving_uart() &&
+              bus.load(status, 1) ==
+                  (IRQ_UART_TX_READY | IRQ_UART_RX_VALID | IRQ_UART_OVERRUN) &&
+              bus.load(data, 1) == 'X' && bus.load(data, 1) == 'Y',
+          "RX stalled during blocking serial access");
+}
+
+void uart_batches(rd::Window timer)
+{
+    rd::Profile p{};
+    p.timer = timer;
+    p.uart = {0x100, 8};
+    p.clocks_per_bit = 4;
+    p.uart_rx_depth = 4;
+    p.uart_rx_trigger = 3;
+    p.spi = {0x200, 16};
+    p.half_period = 6;
+    rd::Bus bus(p, {});
+    const auto data = p.uart.base, status = data + IRQ_UART_STATUS;
+    bus.store(timer.base + 20, 4, 2);
+    auto quiet = [&](unsigned ticks)
+    {
+        while (ticks--)
+        {
+            bus.tick();
+            check(!bus.interrupt_pending(), "early RX batch");
+        }
+    };
+
+    bus.schedule_uart("ABC", 1);
+    quiet(1);
+    check(bus.load(status, 1) == (IRQ_UART_TX_READY | IRQ_UART_RX_VALID),
+          "batching hid raw RX status");
+    quiet(79);
+    bus.tick();
+    check(bus.interrupt_pending() && bus.load(data, 1) == 'A' &&
+              !bus.interrupt_pending(),
+          "RX threshold or partial drain");
+    quiet(79);
+    bus.tick();
+    check(bus.interrupt_pending() && bus.load(data, 1) == 'B' &&
+              bus.interrupt_pending() && bus.load(data, 1) == 'C' &&
+              !bus.interrupt_pending(),
+          "RX timeout did not persist through drain");
+
+    // A good arrival on the timeout edge reloads the timer. A bad stop
+    // reports a framing error but cannot postpone the pending bytes.
+    bus.schedule_uart("D", 1);
+    quiet(1);
+    bus.schedule_uart("E", 80);
+    quiet(79);
+    bus.begin_cpu_step();
+    check(!bus.interrupt_pending(),
+          "timeout observed before the sampling edge");
+    bus.end_cpu_step();
+    check(!bus.interrupt_pending(), "coincident arrival lost to timeout");
+    bus.schedule_uart("?", 40, true);
+    quiet(79);
+    bus.tick();
+    check(bus.interrupt_pending() &&
+              bus.load(status, 1) ==
+                  (IRQ_UART_TX_READY | IRQ_UART_RX_VALID | IRQ_UART_FRAMING) &&
+              bus.load(data, 1) == 'D' && bus.load(data, 1) == 'E',
+          "framing error delayed RX service");
+
+    // The fifth byte arrives 40 clocks after the last stored byte and
+    // overruns the FIFO. Draining below the trigger leaves 40 of 80
+    // timeout clocks, even if software clears the sticky flag.
+    bus.store(status, 1, IRQ_UART_FRAMING);
+    bus.schedule_uart("FGHIJ", 1);
+    for (unsigned i = 0; i < 1 + 4 * 40; ++i)
+        bus.tick();
+    check(bus.load(status, 1) ==
+                  (IRQ_UART_TX_READY | IRQ_UART_RX_VALID | IRQ_UART_OVERRUN) &&
+              bus.interrupt_pending() && bus.load(data, 1) == 'F' &&
+              bus.load(data, 1) == 'G' && !bus.interrupt_pending(),
+          "RX overrun or partial drain");
+    bus.store(status, 1, IRQ_UART_OVERRUN);
+    quiet(39);
+    bus.tick();
+    check(bus.interrupt_pending() && bus.load(data, 1) == 'H' &&
+              bus.load(data, 1) == 'I' && !bus.interrupt_pending() &&
+              bus.load(status, 1) == IRQ_UART_TX_READY,
+          "overrun delayed RX timeout");
+
+    // A blocking write skips 96 ticks. The byte arrived at tick 16.
+    bus.schedule_uart("X", 16);
+    bus.store(p.spi.base, 1, 0);
+    bus.store(p.spi.base, 1, 0);
+    check(bus.interrupt_pending() && bus.load(data, 1) == 'X',
+          "RX quiet time started at the end of a stalled access");
+}
+
+void uart_transmit_queue(rd::Window timer)
+{
+    rd::Profile p{};
+    p.timer = timer;
+    p.uart = {0x100, 8};
+    p.clocks_per_bit = 4;
+    p.uart_rx_depth = 2;
+    p.uart_tx_depth = 4;
+    p.uart_tx_trigger = 1;
+    rd::Bus bus(p, {});
+    std::string output;
+    bus.uart_output = [&](uint8_t byte)
+    {
+        output.push_back(byte);
+    };
+    const auto data = p.uart.base, status = data + IRQ_UART_STATUS;
+    bus.store(timer.base + 20, 4, 4);
+    check(bus.load(status, 1) == (IRQ_UART_TX_READY | IRQ_UART_TX_IDLE) &&
+              bus.interrupt_pending(),
+          "TX did not start idle");
+    bus.store(data, 1, 'A');
+    check(bus.load(status, 1) == IRQ_UART_TX_READY && bus.interrupt_pending(),
+          "first TX write did not clear idle");
+    bus.store(data, 1, 'B');
+    check(bus.load(status, 1) == IRQ_UART_TX_READY && !bus.interrupt_pending(),
+          "TX space incorrectly raised interrupt");
+    bus.store(data, 1, 'C');
+    bus.store(data, 1, 'D');
+    check(bus.load(status, 1) == 0 && bus.load(timer.base, 4) == 0,
+          "TX capacity before first transfer");
+    bus.tick();
+    check(bus.load(status, 1) == IRQ_UART_TX_READY, "first shifter load");
+    bus.store(data, 1, 'E');
+    bus.schedule_uart("?", 40);
+    bus.store(data, 1, 'F');
+    // A ends on clock 41. B enters the shifter on clock 42, freeing
+    // the slot for F. RX kept running while the store was stalled.
+    check(bus.load(timer.base, 4) == 42 && output == "A" &&
+              bus.load(status, 1) == IRQ_UART_RX_VALID &&
+              bus.load(data, 1) == '?',
+          "full TX wait, transfer or concurrent RX");
+    for (unsigned tick = 43; tick <= 246; ++tick)
+    {
+        bus.tick();
+        unsigned expected = (tick >= 83 ? IRQ_UART_TX_READY : 0) |
+                            (tick == 246 ? IRQ_UART_TX_IDLE : 0);
+        check(bus.load(status, 1) == expected &&
+                  bus.interrupt_pending() == (tick >= 165) &&
+                  output.size() == tick / 41,
+              "TX queue boundary");
+    }
+    check(output == "ABCDEF", "TX queue order");
+}
+
+void interrupt_poll_equivalence(rd::Window timer)
+{
+    // The console has no DMA. Combine devices to exercise the fast path
+    // with a deadline on each load and branch in a long BUSY stretch.
+    rd::Profile p{};
+    p.timer = timer;
+    p.rom = {0, 16};
+    p.ram = {0x100, 32};
+    p.dma = {0x200, 32};
+    p.spi = {0x300, 16};
+    p.half_period = 1;
+    p.uart = {0x400, 8};
+    p.uart_rx_depth = 1;
+    p.clocks_per_bit = 4;
+    const std::vector<uint32_t> image = {
+        imm(9, 2, 12, 1, 4), // lw r1, 12(r4)
+        split(13, 0, -2),    // beq r1, r2, -4
+        0x0f,                // jal r0, 0
+        0x0f                 // Stay in the handler to observe late entry.
+    };
+    auto compare = [&](unsigned deadline, unsigned sources, unsigned enabled,
+                       unsigned extra = 0, unsigned arrival = 0)
+    {
+        rd::Bus fast(p, image), reference(p, image);
+        rd::Cpu a(0);
+        a.regs[2] = 1;
+        a.regs[4] = p.dma.base;
+        a.csr[rd::Cpu::TrapVector] = 12;
+        a.csr[rd::Cpu::InterruptEnable] = 1;
+        auto b = a;
+        for (auto *bus : {&fast, &reference})
+        {
+            bus->store(p.dma.base, 4, p.ram.base);
+            bus->store(p.dma.base + 4, 4, p.spi.base);
+            bus->store(p.dma.base + 8, 4, 25);
+            bus->store(p.dma.base + 12, 1, 1);
+            if (sources & 1)
+            {
+                bus->store(timer.base + 8, 4, deadline);
+                bus->store(timer.base + 12, 4, 0);
+            }
+            if (sources & 4)
+            {
+                bus->store(p.uart.base, 1, 'A');
+                bus->store(p.uart.base, 1, 'B');
+            }
+            if (sources & (2 | 8))
+                bus->schedule_uart("ZY", arrival ? arrival : deadline,
+                                   sources & 8);
+            bus->store(timer.base + 20, 4, enabled);
+        }
+        const unsigned steps = deadline + 1 + extra;
+        for (unsigned i = 0; i < steps; ++i)
+        {
+            b.step(reference);
+            check(b.active == (i >= deadline),
+                  "single-step interrupt boundary");
+        }
+        check(a.run(fast, steps) == steps && a.active && !a.halted &&
+                  a.pc == b.pc && a.regs == b.regs && a.csr == b.csr &&
+                  a.csr[rd::Cpu::TrapCause] == 0x8000000bu &&
+                  fast.load(p.dma.base + 12, 4) == 1 &&
+                  fast.load(timer.base + 16, 4) == (sources | 4u) &&
+                  fast.load(timer.base + 16, 4) ==
+                      reference.load(timer.base + 16, 4) &&
+                  fast.load(timer.base, 4) == steps &&
+                  fast.load(timer.base, 4) == reference.load(timer.base, 4) &&
+                  fast.load(timer.base + 4, 4) ==
+                      reference.load(timer.base + 4, 4),
+              "poll batching skipped an interrupt");
+        check(fast.load(p.uart.base + IRQ_UART_STATUS, 1) ==
+                      reference.load(p.uart.base + IRQ_UART_STATUS, 1) &&
+                  fast.load(p.uart.base, 1) == reference.load(p.uart.base, 1),
+              "poll batching changed UART state");
+    };
+    for (unsigned deadline = 0; deadline < 128; ++deadline)
+    {
+        compare(deadline, 1, 1);
+        if (!deadline)
+            continue;
+        compare(deadline, 2, 2);
+        compare(deadline, 8, 8);
+        for (unsigned enabled : {1u, 2u, 3u})
+            compare(deadline, 3, enabled);
+    }
+    // A full TX holding register becomes ready on tick 40.
+    compare(39, 4, 4);
+    // With a queue, the two writes delay the TX interrupt until the second
+    // shifter load at tick 42. Compare with one step per instruction.
+    p.uart_tx_depth = 4;
+    compare(41, 4, 4);
+    p.uart_tx_depth = 1;
+    // The first byte completes on the taken branch. Looking only at the
+    // next byte would skip the pending interrupt with budget left.
+    compare(2, 2, 2, 15);
+    // The last byte is followed by silence. The shortcut must still stop
+    // when the batch timeout expires, on either half of the polling loop.
+    p.uart_rx_depth = 4;
+    p.uart_rx_trigger = 3;
+    for (unsigned first = 1; first <= 8; ++first)
+        compare(first + 120, 2, 2, 15, first);
+}
 } // namespace
 
 int main(int argc, char **argv)
@@ -913,6 +1319,15 @@ int main(int argc, char **argv)
     check(expected_m == "on" || expected_m == "off", "invalid M setting");
     check(p->features.multiply == (expected_m == "on"), "profile M gate");
     cpu_data_and_uart_input();
+    if (p->timer.size)
+    {
+        input_register(p->inputs, p->timer);
+        timer_registers(p->timer);
+        uart_arrivals(p->timer);
+        uart_batches(p->timer);
+        uart_transmit_queue(p->timer);
+        interrupt_poll_equivalence(p->timer);
+    }
     if (p->rom.size >= 8)
     {
         arithmetic(*p);

@@ -2,10 +2,18 @@
 // ordered data slot prevents MMIO from passing a pending cache refill.
 module arty_game_soc
     #(parameter integer ENABLE_TP1 = 1, ENABLE_LCD = 0, UART0_BAUD = 500000,
-      parameter integer CLOCK_HZ = 65000000, I_INDEX_BITS = 10,
+`ifdef CACHED_CONSOLE
+      parameter integer INPUTS_BITS = 1,
+`endif
+      parameter integer UART0_RX_DEPTH = 1, UART0_RX_TRIGGER = 1,
+                        UART0_TX_DEPTH = 1, UART0_TX_TRIGGER = 0,
+                        CLOCK_HZ = 65000000, I_INDEX_BITS = 10,
                         D_INDEX_BITS = 9,
       parameter [31 : 0] RESET_PC = 0)
     (input wire clk, reset, gfx_clk, gfx_reset, mem_clk, mem_reset, rx, btn0,
+`ifdef CACHED_CONSOLE
+     input wire [INPUTS_BITS - 1 : 0] buttons,
+`endif
      output wire tx, halted, executing,
      output wire lcd_clk, lcd_din, lcd_cs_n, lcd_dc, lcd_reset_n, lcd_bl,
      output wire req_valid, req_write,
@@ -26,7 +34,12 @@ module arty_game_soc
     wire retire_valid;
     wire [31 : 0] retire_pc;
 `endif
+`ifdef CACHED_CONSOLE
+`include "console_windows.vh"
+`else
 `include "cached_windows.vh"
+`endif
+    wire irq;
     wire [WINDOW_COUNT - 1 : 0] live, held, instruction_map;
     reg [31 : 0] pc, address;
     wire fetch, fetch_ready;
@@ -67,7 +80,7 @@ module arty_game_soc
                        .NO_FAULT(WINDOW_POLICY))
         processor(.clk(clk),
                   .reset(reset),
-                  .irq(1'b0),
+                  .irq(irq),
                   .pc(pc),
                   .held_address(address),
                   .code(instruction_map),
@@ -111,8 +124,58 @@ module arty_game_soc
     wire display = graphics || control || lcd;
     wire serial = held[UART0_SLOT];
     wire counters = held[PERF_SLOT] && !write;
+    wire timer, timer_response, timer_fault, timer_ready;
+    wire [31 : 0] timer_data;
+    wire inputs, inputs_response, inputs_fault, inputs_ready;
+    wire [31 : 0] inputs_data;
+    wire unused_rx_available, unused_tx_ready;
+    wire uart_rx_irq, uart_tx_irq, uart_rx_error;
+`ifdef CACHED_CONSOLE
+    wire [IRQ_SOURCE_COUNT : 1] sources;
+    assign sources[IRQ_UART_RX_BIT] = uart_rx_irq;
+    assign sources[IRQ_UART_TX_BIT] = uart_tx_irq;
+    assign sources[IRQ_UART_ERROR_BIT] = uart_rx_error;
+    assign timer = held[IRQ_TIMER_SLOT];
+    irq_timer #(.SOURCE_COUNT(IRQ_SOURCE_COUNT))
+        interrupts(.clk(clk),
+                   .reset(reset),
+                   .sources(sources),
+                   .irq(irq),
+                   .req_valid(offered && timer),
+                   .req_write(write),
+                   .req_word(address[4 : 2]),
+                   .req_mask(mask),
+                   .req_data(data),
+                   .req_ready(timer_ready),
+                   .rsp_valid(timer_response),
+                   .rsp_fault(timer_fault),
+                   .rsp_data(timer_data));
+    assign inputs = held[INPUTS_SLOT];
+    input_levels controls(.clk(clk),
+                          .reset(reset),
+                          .pins({{(32 - INPUTS_BITS){1'b0}}, buttons}),
+                          .req_valid(offered && inputs),
+                          .req_write(write),
+                          .req_mask(mask),
+                          .req_ready(inputs_ready),
+                          .rsp_valid(inputs_response),
+                          .rsp_fault(inputs_fault),
+                          .rsp_data(inputs_data));
+`else
+    assign irq = 0;
+    assign timer = 0;
+    assign timer_ready = 1;
+    assign timer_response = 0;
+    assign timer_fault = 0;
+    assign timer_data = 0;
+    assign inputs = 0;
+    assign inputs_ready = 1;
+    assign inputs_response = 0;
+    assign inputs_fault = 0;
+    assign inputs_data = 0;
+`endif
     wire invalid = !(external_data || rom || scratch || display || serial ||
-                     counters);
+                     counters || timer || inputs);
     wire i_ready, i_response, d_response, i_miss, d_miss;
     wire [31 : 0] i_data, d_data;
     wire i_accepted = fetching && code && i_ready;
@@ -218,11 +281,20 @@ module arty_game_soc
             unsupported_uart_rate invalid();
         end
     endgenerate
-    uart #(.CLKS_PER_BIT(UART_DIVIDE))
+    uart #(.CLKS_PER_BIT(UART_DIVIDE),
+           .RX_DEPTH(UART0_RX_DEPTH),
+           .RX_TRIGGER(UART0_RX_TRIGGER),
+           .TX_DEPTH(UART0_TX_DEPTH),
+           .TX_TRIGGER(UART0_TX_TRIGGER))
         console(.clk(clk),
                 .reset(reset),
                 .rx(rx),
                 .tx(tx),
+                .rx_available(unused_rx_available),
+                .rx_irq(uart_rx_irq),
+                .tx_ready(unused_tx_ready),
+                .tx_irq(uart_tx_irq),
+                .rx_error(uart_rx_error),
                 .req_valid(offered && serial),
                 .req_write(write),
                 .req_word(address[2]),
@@ -298,10 +370,12 @@ module arty_game_soc
     reg immediate;
     wire accepted = external_data ? d_ready
                     : serial      ? uart_ready
+                    : timer       ? timer_ready
+                    : inputs      ? inputs_ready
                     : display     ? gfx_ready
                                   : 1'b1;
-    assign other_response =
-               d_response || local_response || uart_response || immediate;
+    assign other_response = d_response || local_response || uart_response ||
+                            timer_response || inputs_response || immediate;
     assign answered = other_response || gfx_response;
     always @(posedge clk)
     begin
@@ -322,13 +396,17 @@ module arty_game_soc
             if (answered)
             begin
                 busy <= 0;
-                fault <= invalid || (gfx_response && gfx_fault);
-                load <= d_response       ? d_data
-                        : local_response ? local_data
-                        : uart_response  ? uart_data
-                        : gfx_response   ? gfx_data
-                        : counters       ? perf_data
-                                         : boot_word;
+                fault <= invalid || (gfx_response && gfx_fault) ||
+                         (timer_response && timer_fault) ||
+                         (inputs_response && inputs_fault);
+                load <= d_response        ? d_data
+                        : local_response  ? local_data
+                        : uart_response   ? uart_data
+                        : timer_response  ? timer_data
+                        : inputs_response ? inputs_data
+                        : gfx_response    ? gfx_data
+                        : counters        ? perf_data
+                                          : boot_word;
             end
             if (ready && request)
             begin

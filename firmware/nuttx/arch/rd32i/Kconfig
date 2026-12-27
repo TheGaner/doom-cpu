@@ -1,0 +1,16 @@
+config ARCH_CHIP_RD32IMD
+	bool
+	default y
+	select ARCH_HAVE_INTERRUPTSTACK
+	select ARCH_SIZET_LONG
+	select LIBC_ATOMIC_IRQ
+
+config ARCH_CHIP
+	string
+	default "rd32imd" if ARCH_CHIP_RD32IMD
+
+config RD32_BOARD_PREINIT
+	bool
+	help
+		Call rd32_board_preinit once after early data and BSS are ready, with
+		interrupts masked and before the scheduler or heap is available.

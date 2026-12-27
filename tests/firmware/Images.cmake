@@ -106,6 +106,12 @@ if(TARGET rd32i-doomgeneric)
 endif()
 
 doom_cpu_add_firmware_image(
+    arty-console-preload
+    PROFILE rd32imd-arty-boot
+    STARTUP OWN
+    SOURCES arty_console_preload.S
+)
+doom_cpu_add_firmware_image(
     arty-map
     PROFILE rd32imd-arty-boot
     STARTUP OWN
@@ -136,6 +142,68 @@ doom_cpu_add_firmware_image(
     STARTUP OWN
     CONSOLE UART_TX
     SOURCES arty_data.S
+    ASM_INCLUDES report_ok.inc
+)
+foreach(device IN ITEMS timer inputs)
+    doom_cpu_add_firmware_image(
+        arty-console-${device}
+        PROFILE rd32imd-console
+        STARTUP OWN
+        CONSOLE UART_TX
+        SOURCES arty_console_${device}.S
+        ASM_INCLUDES access_fault.inc report_ok.inc
+    )
+endforeach()
+
+doom_cpu_add_firmware_image(
+    arty-console-switch
+    PROFILE rd32imd-console
+    STARTUP OWN
+    CONSOLE UART_TX
+    SOURCES arty_console_switch.S
+    ASM_INCLUDES report_ok.inc
+)
+doom_cpu_add_firmware_image(
+    arty-console-uart
+    PROFILE rd32imd-console
+    STARTUP OWN
+    CONSOLE UART_TX
+    SOURCES arty_console_uart.S
+    ASM_INCLUDES report_ok.inc
+)
+doom_cpu_add_firmware_image(
+    arty-console-batch
+    PROFILE rd32imd-console
+    STARTUP OWN
+    CONSOLE UART_TX
+    SOURCES arty_console_batch.S
+    ASM_INCLUDES report_ok.inc
+)
+foreach(device IN ITEMS dialog pins ddr)
+    doom_cpu_add_firmware_image(
+        arty-console-${device}
+        PROFILE rd32imd-console
+        STARTUP OWN
+        CONSOLE UART_TX
+        SOURCES arty_console_${device}.S
+        ASM_INCLUDES report_ok.inc
+    )
+endforeach()
+doom_cpu_add_firmware_image(
+    arty-console-frame
+    PROFILE rd32imd-console
+    STARTUP CRT0
+    SOURCES arty_console_frame.c
+    C_OPTIONS
+        "-I${PROJECT_SOURCE_DIR}/firmware/platforms/tp1"
+        "-I${DOOM_CPU_TEXEL_PIPELINE_V1_REG_DIR}"
+)
+doom_cpu_add_firmware_image(
+    arty-console-load
+    PROFILE rd32imd-console-lcd
+    STARTUP OWN
+    CONSOLE UART_TX
+    SOURCES arty_console_load.S
     ASM_INCLUDES report_ok.inc
 )
 
