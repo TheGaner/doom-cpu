@@ -38,7 +38,29 @@ nuttx_register(nuttx-inputs nuttx 180 COMMAND ${check_inputs})
 nuttx_register(nuttx-stage nuttx 180 COMMAND ${check_stage})
 nuttx_register(nuttx-abi nuttx 60 COMMAND ${check_abi})
 nuttx_register(nuttx-game-config nuttx 60 COMMAND ${check_game_config})
+get_target_property(telnet_image nuttx-telnet DOOM_CPU_FIRMWARE_ROM)
+set(telnet_check
+    ${test_driver}
+    "${checks}/check_nuttx_telnet.py"
+    "${PROJECT_BINARY_DIR}/targets"
+    "${telnet_image}"
+    "${nuttx_version}"
+)
+set(telnet_inputs nuttx-telnet arty-console-net-sim arty-console-preload-rom)
+add_custom_target(check-nuttx-telnet COMMAND ${telnet_check} DEPENDS ${telnet_inputs} VERBATIM)
+nuttx_register(nuttx-telnet-rtl nuttx-rtl 900 COMMAND ${telnet_check})
+get_target_property(net_slot arty-flash-net-slot ARTY_FLASH_SLOT)
+set(net_boot_check ${telnet_check} "${net_slot}")
+set(net_boot_inputs arty-flash-net-slot arty-flash-net-sim arty-flash-net-rom)
+add_custom_target(
+    check-nuttx-flash-net
+    COMMAND ${net_boot_check}
+    DEPENDS ${net_boot_inputs}
+    VERBATIM
+)
+nuttx_register(nuttx-flash-net-rtl nuttx-rtl 900 COMMAND ${net_boot_check})
 if(TARGET nuttx-test-inputs)
+    add_dependencies(nuttx-test-inputs ${telnet_inputs} ${net_boot_inputs})
     add_dependencies(nuttx-interpreter-inputs nuttx-configure nuttx-libraries-game rd32-interpreter)
     add_dependencies(nuttx-test-inputs arty-console-sim arty-game-rom)
 endif()

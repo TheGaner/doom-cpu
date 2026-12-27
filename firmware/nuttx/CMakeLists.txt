@@ -55,6 +55,16 @@ set(port_libs ${boot_libs})
 list(FILTER port_libs INCLUDE REGEX "${port_pattern}")
 function(nuttx_variant suffix fragments)
     set(result "${boot_work}${suffix}")
+    set(generated "${boot_work}/generated")
+    if(suffix STREQUAL "-telnet")
+        set(generated "${result}/generated")
+        get_property(net_header GLOBAL PROPERTY DOOM_CPU_SOC.rd32imd-console-net.C_HEADER)
+        get_property(net_regions GLOBAL PROPERTY DOOM_CPU_SOC.rd32imd-console-net.REGIONS)
+        if(NOT net_regions STREQUAL regions)
+            message(FATAL_ERROR "Network console and UART guest memory regions disagree")
+        endif()
+        file(CONFIGURE OUTPUT "${generated}/rd32_soc.h" CONTENT "@net_header@" @ONLY)
+    endif()
     set(outputs "")
     foreach(library IN LISTS ARGN)
         cmake_path(GET library FILENAME filename)
@@ -66,7 +76,7 @@ function(nuttx_variant suffix fragments)
             "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/configure.py" "${boot_work}"
             "${result}" "${fragments}" "${CMAKE_COMMAND}" "${CMAKE_C_COMPILER}" "${kconfig_bin}"
             "${DOOM_CPU_TOOLCHAIN_DIR}/llvm/bin" "${march}" "${nuttx_version}"
-            arty-a7-100t/configs/boot "${code_base}" "${code_size}" ${host_sdk}
+            arty-a7-100t/configs/boot "${generated}" "${code_base}" "${code_size}" ${host_sdk}
         BYPRODUCTS "${result}/application.rsp"
         DEPENDS nuttx-stage clang llvm-archive-tools lld llvm-objcopy llvm-objdump
         VERBATIM
@@ -95,6 +105,13 @@ set(nsh_libs
     apps/builtin/libapps_builtin.a
 )
 nuttx_variant(-nsh "${nsh_config}" ${nsh_libs})
+nuttx_variant(
+    -telnet
+    "${nsh_config};telnet.config"
+    ${nsh_libs}
+    net/libnet.a
+    apps/system/telnetd/libapps_telnetd.a
+)
 nuttx_variant(-game "${nsh_config};controls.config;game.config" ${nsh_libs})
 # The oversized argument test must reach the release error return past DEBUGASSERT.
 nuttx_variant(-release polled.config ${port_libs})
@@ -128,4 +145,43 @@ set_target_properties(
         NUTTX_NSH_MARKER "${nsh_marker}"
 )
 
+# Both loaders consume the same flat image as the UART uploader.
+function(arty_boot_slot name target guest limit)
+    set(dir "${PROJECT_BINARY_DIR}/targets/${name}")
+    set(slot "${dir}/slot.bin")
+    set(tools "${PROJECT_SOURCE_DIR}/tools/arty")
+    add_custom_command(
+        OUTPUT "${slot}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${dir}"
+        COMMAND
+            "${Python3_EXECUTABLE}" -B "${tools}/flash.py" "${guest}" "${slot}"
+            "${ARTY_FLASH_MAGIC}" "${limit}"
+        DEPENDS "${tools}/flash.py" "${tools}/pixels.py" "${guest}"
+        VERBATIM
+    )
+    add_custom_target(${name} DEPENDS "${slot}")
+    add_dependencies(${name} ${target})
+    set_property(TARGET ${name} PROPERTY ARTY_FLASH_SLOT "${slot}")
+endfunction()
+
+# The network shell is an independent guest. The game never runs telnetd.
+block()
+    set(target nuttx-telnet)
+    set(output "${PROJECT_BINARY_DIR}/targets/${target}")
+    set(provider nuttx-libraries-telnet)
+    get_target_property(libraries ${provider} NUTTX_ARCHIVES)
+    file(CONFIGURE OUTPUT "${output}/memory.ld" CONTENT "@regions@" @ONLY)
+    doom_cpu_link_rom(
+        "${target}"
+        "${output}"
+        "${boot_script}"
+        INPUTS ${libraries} "${rd32i_builtins_archive}"
+        OPTIONS ${boot_flags} --gc-sections ${nsh_hooks}
+    )
+    add_dependencies(${provider} rd32i-builtins)
+    add_custom_target(${target} DEPENDS "${output}/${target}.bin")
+    add_dependencies(${target} ${provider})
+    set_property(TARGET ${target} PROPERTY DOOM_CPU_FIRMWARE_ROM "${output}/${target}.bin")
+    arty_boot_slot(arty-flash-net-slot ${target} "${output}/${target}.bin" ${ARTY_NET_FLASH_LIMIT})
+endblock()
 include("${PROJECT_SOURCE_DIR}/tests/firmware/NuttX.cmake")

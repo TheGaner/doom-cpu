@@ -10,6 +10,61 @@ Each `checkpoint_sha256` entry hashes an available raw frame. We recovered 44 of
 
 `panel_visibility` is the receipt's observation. Null means the field was absent, and `unknown` means no observation was recorded. `panel_in_notes` preserves the separate early observations from the [LCD test notes](arty-games.md#lcd-playback). See [earlier runs](#earlier-runs) for the two LCD runs that measured the same rounded rate with different visual outcomes.
 
+## NuttX Ethernet shell
+
+The [direct-cable shell](../../firmware/nuttx/README.md#direct-ethernet-shell) used netlist `021cf89022ea` on top of `4eaae23`. These are routed clock estimates in MHz. The required CPU, DDR, graphics and two MII frequencies are 65, 83⅓, 25, 25 and 25 MHz.
+
+| Seed | CPU | DDR | Graphics | MII RX | MII TX | Result |
+|---:|---:|---:|---:|---:|---:|---|
+| 1 | 62.54 | 89.81 | 39.99 | 167.08 | 83.61 | CPU miss |
+| 2 | 66.52 | 97.03 | 39.86 | 157.18 | 85.34 | Packaged |
+| 4 | 65.02 | 85.05 | 40.79 | 178.73 | 87.15 | Pass |
+
+Seed 2 passed the clock crossing checks and decoded frame comparison. These estimates cover the FPGA logic. They do not measure PHY pin setup and hold.
+
+**Simulation.** Guest `61def2faca59` left `/dev/telnet0` registered after exit. Enabling pseudo-filesystem operations restored the second login. Guest `d49dc953373a` still lost the third banner during rapid reconnects with four socket callbacks. With 32 callbacks and network logging, `52ca43e3f676` passed two 11-session Verilator runs, one with Telnet options and one without. Both exercised empty lines.
+
+**Board, 2026-12-27 UTC.** Volatile configuration `d2587a6b3c61` and guest `52ca43e3f676` ran NuttX 13.1.1. Receipt `984b6e634673` records a 274,980-byte upload and DDR verification in 6.51 s. The 100 ms UART sleep returned in 112 ms. Flash stayed unchanged.
+
+The direct cable negotiated 100 Mb/s full duplex. All 12 consecutive Mac Telnet sessions reached the prompt, accepted a blank Return, answered `uname -srm` and closed on `exit`. They alternated between implicit and explicit port 23. Under this load NuttX logged reuse of closing TCP connections. Two more sessions checked the shell diagnostics and `top` exit. Four subsequent ICMP echoes returned in 3.680–18.448 ms, averaging 11.834 ms. The polling driver is intended for interactive diagnostics. No throughput measurement was made.
+
+One `rdperf` sample at the shell counted 7,024,562 clocks and 1,247,308 retired instructions, or 5.63 CPI. Instruction requests, misses and wait clocks were 7,013,034, 95 and 6,353. Data counts were 3,196, 6 and 3,308. The sample includes the idle loop and says nothing about Doom frame time.
+
+### CPU load accounting
+
+**Simulation.** On `81d6c7a`, the Ethernet worker woke every second tick. The SYSCLK watchdog sampled the task at that same boundary. During a quiet 300 ms UART sleep the following `cat /proc/cpuload` reported 50.0%. Counting elapsed timer cycles gave 2.4% for the same test, including startup and the shell. The following `ps` reported 0.2% for `lpwork`.
+
+For an independent check, the RTL event trace watched retirements at `poll_mac` and `nxsched_switch_context`. Each worker interval ran from the switch before a poll to the switch after it. Twelve consecutive poll periods spanned 15,600,000 clocks in each run.
+
+| Guest SHA-256 prefix | Accounting | Median worker clocks | Worker share of elapsed clocks |
+|---|---|---:|---:|
+| `52ca43e3f676` | System tick samples | 2,650 | 0.204% |
+| `f5ca80a96e63` | Elapsed timer counts | 2,910 | 0.224% |
+
+Accounting added about 260 clocks per quiet poll interval. The [idle loop](../../firmware/nuttx/arch/rd32i/src/rd32imd/idle.c) still retires a call, a return and a jump per iteration. Both samples reported 5.63 CPI.
+
+**Board, 2026-12-27 UTC.** With the same volatile configuration and guest `f5ca80a96e63`, receipt `e1b0b63381fc` records the 274,972-byte upload. Two Telnet sessions read 0.6% and 0.7% total CPU load. Their `ps` readings for `lpwork` were 0.4% and 0.5%, including network activity. `rdperf` reported 7,024,167 clocks, 1,246,389 instructions and 5.64 CPI. Another 12 interactive logins passed the blank-line test. All four subsequent pings received replies. At 61 and 72 seconds of uptime, spanning a wrap of the 65 MHz timer’s low word, total load read 1.0% both times.
+
+### Standalone Ethernet shell
+
+The [standalone network build](../../firmware/nuttx/README.md#standalone-boot-and-recovery) adds the read-only NOR port to the MII console. Netlist `3bd53784ce98` uses boot ROM `473056e99c78`. The table shows routed estimates in MHz under the same constraints as the UART network build.
+
+| Seed | CPU | DDR | Graphics | MII RX | MII TX | Result |
+|---:|---:|---:|---:|---:|---:|---|
+| 1 | 60.92 | 94.48 | 40.92 | 172.50 | 105.14 | CPU miss |
+| 2 | 65.91 | 89.37 | 38.07 | 153.54 | 99.74 | Packaged |
+| 3 | 58.25 | 89.65 | 38.57 | 181.88 | 98.76 | CPU miss |
+
+Seed 2 passed the clock crossing checks. The decoder verified 9,012 source frames and 436 zero-filled frames.
+
+**Simulation.** The [pin test](../../tests/firmware/check_nuttx_telnet.py) booted guest `f5ca80a96e63` from slot `06bcb1de46e6` in 68,747 NOR word reads. ARP, ICMP echo, shell diagnostics and four TCP sessions passed. SW3 skipped all reads. An oversized length and a bad payload digest each selected UART recovery.
+
+**Board, 2026-12-27 UTC.** With FPGA configuration `e314848fb40b` in SRAM and the network slot empty, the ROM refused a stale DDR jump. UART recovery loaded NuttShell and passed `uname` and the sleep test. After the slot write, the same volatile configuration reached `FLASH OK` in 0.339 s from the start of UART observation. It started the daemon and shell without host input (receipt `cad57a047558`). Four ICMP replies and two diagnostic sessions passed.
+
+**Standalone.** Both 16 MiB backups matched the previous Doom installation. The full readback after each write preserved the LCD game slot. Reconfiguring via JPROGRAM with no host bitstream reached `FLASH OK` in 12.276 s, then started Telnet and NuttShell without UART input (receipt `d6609de12c25`). Two earlier five-second listeners timed out before the banner. On the first reboot all four pings returned, one later than the one-second wait, and both Telnet sessions passed.
+
+After the captured reboot, all four pings returned within 34 ms. Two diagnostic sessions, 12 interactive connections alternating implicit and explicit port 23, and two CPU load checks passed. Total CPU load read 0.8% and 0.7%, with `lpwork` at 0.6% and 0.5%. These readings include the Telnet session.
+
 ## Routed NuttX console images
 
 The [console builds](../../firmware/nuttx/README.md#arty-bring-up) on top of `35d4b8c` enable the interrupt lines, UART queues and input pins. Routed frequency estimates below are in MHz. The board clocks remain 65, 83⅓ and 25 MHz. The two packaged images passed DDR I/O, PLL, crossing and decoded frame checks. The [board runs](#nuttx-over-uart) tested both packages.
