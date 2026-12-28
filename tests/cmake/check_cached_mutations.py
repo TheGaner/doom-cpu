@@ -1,4 +1,4 @@
-"""Exercise the cached memory checks with isolated changes to a real LCD estimate."""
+"""Exercise the cached memory checks with isolated changes to the real estimates."""
 
 from contextlib import redirect_stdout
 from io import StringIO
@@ -8,7 +8,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from check_cached_estimate import BTB, TOP, verify
+from check_cached_estimate import BTB, TOP, instances, verify
 
 
 def module(name):
@@ -42,7 +42,7 @@ class CachedEstimateTest(unittest.TestCase):
         cells = stats["design"]["num_cells_by_type"]
         flops = {"$_DFFE_PP_": cells.get("$_DFFE_PP_", 0) + 8192}
         with patch.dict(top, memories=arrays), patch.dict(cells, flops):
-            self.reject(r"Undeclared array arty_game_soc\.undeclared has 8192 bits")
+            self.reject(r"Undeclared array cached_soc\.undeclared has 8192 bits")
 
     def test_nested_array_limit(self):
         starts = module("texel_setup")["memories"]["starts"]
@@ -50,19 +50,19 @@ class CachedEstimateTest(unittest.TestCase):
             self.reject(r"Undeclared array texel_setup\.starts has 1801 bits")
 
     def test_cache_swap(self):
-        banks = module("arty_cache")["cells"]
+        banks = module("line_cache")["cells"]
         with patch.dict(banks, instructions=banks["operands"], operands=banks["instructions"]):
             self.reject(r"cache\.(instructions|operands)\..* expected")
 
     def test_other_mutations(self):
-        palette = modules["arty_palette"]
+        palette = modules["frame_palette"]
         cells = stats["design"]["num_cells_by_type"]
         for target, change, message in (
             (palette["memories"]["staging"], {"width": 8, "size": 512}, "expected 2 x 256 x 16"),
             (cells, {"texel_colormap_bank": 13}, "expected 14 black boxes"),
             (cells, {"RAMB36E1": 1}, "generic Yosys logic.*RAMB36E1"),
             (cells, {"unknown_ram": 3}, "generic Yosys logic.*unknown_ram"),
-            (modules["arty_boot_rom"]["attributes"], {"blackbox": 1}, "Unresolved module"),
+            (modules["cached_boot_rom"]["attributes"], {"blackbox": 1}, "Unresolved module"),
             (modules[TOP]["parameter_default_values"], {"RESET_PC": "1"}, "lcd-boot hardware"),
             (palette["attributes"], {"src": "path/xilinx/cells_sim.v:12"}, "Platform-specific"),
         ):
@@ -70,9 +70,36 @@ class CachedEstimateTest(unittest.TestCase):
                 self.reject(message)
 
 
+class StreamEstimateTest(unittest.TestCase):
+    def reject(self, message):
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, message):
+            verify("console-flash-stream", stream, stream_stats, btb_entries)
+
+    def test_queue(self):
+        arrays = stream[paths["console.receive"]]["memories"]
+        queue = next(iter(arrays.values()))
+        with patch.dict(queue, size=512):
+            self.reject("Expected one stream RX queue")
+        with patch.dict(arrays, extra=queue):
+            self.reject("Expected one stream RX queue")
+        with patch.dict(arrays, {"renamed": queue}, clear=True):
+            self.reject("Expected one stream RX queue")
+
+    def test_packets(self):
+        mac = stream[paths["with_net.mac"]]["cells"]
+        with patch.dict(mac, rx_ram=mac["tx_ram"]):
+            self.reject(r"mac\.rx_ram expected 1 x 2048 x 32")
+        dma = paths["with_net.mac.with_dma.dma_ram"]
+        with patch.dict(stream_stats["design"]["num_cells_by_type"], {dma: 1}):
+            self.reject("expected 2 black boxes")
+
+
 if __name__ == "__main__":
     hierarchy, synthesis = map(Path, sys.argv[1:3])
     btb_entries = int(sys.argv[3])
     modules = json.loads(hierarchy.read_text())["modules"]
     stats = json.loads(synthesis.read_text())
+    stream = json.loads(Path(sys.argv[4]).read_text())["modules"]
+    stream_stats = json.loads(Path(sys.argv[5]).read_text())
+    paths = dict(instances(stream))
     unittest.main(argv=sys.argv[:1])

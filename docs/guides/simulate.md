@@ -9,6 +9,8 @@ There are two ways to run a program.
 
 Both load the same raw ROM. Set up the submodules and PyYAML as shown in the [README](../../README.md#pick-a-check). The first firmware build compiles Clang, the linker and the runtime from source.
 
+When editing RTL, list included files in the design's `HEADERS`. The [simulation build](../../cmake/flows/simulation/Verilate.cmake) tracks both sources and headers so a change that splits or joins generated C++ files works in the same build directory.
+
 ## Hello World
 
 ```sh
@@ -113,6 +115,8 @@ A `reset` row records the first reset edge. Its `value` is the TX FIFO occupancy
 | `tx_end`, `tx_short` | The stop bit ends at the expected boundary or the TX pin falls early after the midpoint. Value holds the decoded byte. PC is zero. |
 
 ## Doom
+
+For processor or cached SoC changes, run the [NuttX streaming regressions](../../firmware/nuttx/README.md#ctest) on both panel models.
 
 Start with a single [wall column](../learning.md). Build `benchmark-wall-poc`
 for RD32I or `benchmark-wall-poc-rd32im` for hardware multiplication. Both

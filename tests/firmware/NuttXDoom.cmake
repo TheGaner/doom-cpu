@@ -4,7 +4,7 @@ function(nuttx_game_check name suite seconds)
     cmake_parse_arguments(
         PARSE_ARGV 3
         run
-        ""
+        "CI"
         "WORKING_DIRECTORY"
         "COMMAND;DEPENDS;CHECKS;PROPERTIES"
     )
@@ -23,8 +23,11 @@ function(nuttx_game_check name suite seconds)
     endif()
     string(REGEX REPLACE "^check-" "" test "${name}")
     add_custom_target(${test}-inputs DEPENDS ${run_DEPENDS})
+    set(ci_inputs "")
     if(suite STREQUAL "nuttx")
         add_dependencies(nuttx-interpreter-inputs ${test}-inputs)
+    elseif(run_CI)
+        set(ci_inputs CI_INPUTS ${test}-inputs)
     else()
         add_dependencies(nuttx-test-inputs ${test}-inputs)
     endif()
@@ -32,6 +35,7 @@ function(nuttx_game_check name suite seconds)
         ${test}
         ${suite}
         ${seconds}
+        ${ci_inputs}
         PROPERTIES RESOURCE_LOCK nuttx-game ${run_PROPERTIES}
         WORKING_DIRECTORY "${run_WORKING_DIRECTORY}"
         COMMAND ${run_COMMAND}
@@ -43,9 +47,13 @@ function(nuttx_game_tests target)
     # Link test hooks separately against the unmodified game objects.
     function(link_game_test name)
         set(image "${target}-${name}")
-        # Test state such as the walk recorder belongs to the application.
-        set(object "${image}.deferred")
-        list(TRANSFORM ARGN PREPEND "--wrap=" OUTPUT_VARIABLE hooks)
+        cmake_parse_arguments(PARSE_ARGV 1 test "EARLY" "" "")
+        # Kernel hooks run before the deferred game state is initialized.
+        set(object "${image}")
+        if(NOT test_EARLY)
+            string(APPEND object ".deferred")
+        endif()
+        list(TRANSFORM test_UNPARSED_ARGUMENTS PREPEND "--wrap=" OUTPUT_VARIABLE hooks)
         doom_cpu_compile_source(
             "${object}"
             "${PROJECT_SOURCE_DIR}/tests/firmware/nuttx_doom-${name}.c"
@@ -96,48 +104,105 @@ function(nuttx_game_tests target)
     if("ethernet" IN_LIST instances)
         if(BUILD_TESTING)
             demo_replay(arty-console-stream-sim)
+            block()
+                list(PREPEND inputs "${output}/autostart.o")
+                link_game_test(
+                    offline
+                    EARLY
+                    readline_fd_ex
+                    rd32_ethernet_register
+                    remote_start
+                    socket
+                    bind
+                    listen
+                    close
+                )
+            endblock()
+            set(checks "${PROJECT_SOURCE_DIR}/tests/firmware")
+            set(python "${Python3_EXECUTABLE}" -I -B)
+            set(dump "${DOOM_CPU_TOOLCHAIN_DIR}/llvm/bin/llvm-objdump")
+            set(game "${output}/${flash_guest}.bin")
             foreach(mirror IN ITEMS pico tft)
                 set(suffix "")
+                set(hosted "")
+                set(live_timeout 1800)
                 if(mirror STREQUAL "tft")
                     set(suffix "-tft")
+                    set(hosted CI)
+                    set(live_timeout 3180)
                 endif()
+                set(runner arty-console-stream${suffix}-sim)
+                set(peer
+                    "${dump}"
+                    "${game}"
+                    "${sim_dir}/${runner}/app/arty_game_sim"
+                    "${sim_dir}/arty-console-preload-rom"
+                    ${mirror}
+                )
+                set(inputs ${slot_target} ${runner} arty-console-preload-rom)
+                set(boot
+                    ${python}
+                    "${checks}/check_stream_boot.py"
+                    "${dump}"
+                    "${sim_dir}"
+                    "${game}"
+                    "${slot}"
+                    ${mirror}
+                )
+                set(flash_inputs ${inputs} arty-flash-rom arty-flash-stream${suffix}-sim)
                 nuttx_game_check(
                     check-${target}-live${suffix}-rtl
                     nuttx-rtl
-                    600
-                    COMMAND
-                        "${Python3_EXECUTABLE}"
-                        -I
-                        -B
-                        "${PROJECT_SOURCE_DIR}/tests/firmware/check_stream.py"
-                        "${DOOM_CPU_TOOLCHAIN_DIR}/llvm/bin/llvm-objdump"
-                        "${output}/${flash_guest}.bin"
-                        "${sim_dir}/arty-console-stream${suffix}-sim/app/arty_game_sim"
-                        "${sim_dir}/arty-console-preload-rom"
-                        ${mirror}
-                    DEPENDS ${slot_target} arty-console-stream${suffix}-sim arty-console-preload-rom
+                    ${live_timeout}
+                    ${hosted}
+                    COMMAND ${python} "${checks}/check_stream.py" ${peer}
+                    DEPENDS ${inputs}
                 )
                 nuttx_game_check(
                     check-nuttx-flash-stream${suffix}
                     nuttx-long
                     3600
-                    COMMAND
-                        "${Python3_EXECUTABLE}"
-                        -I
-                        -B
-                        "${PROJECT_SOURCE_DIR}/tests/firmware/check_stream_boot.py"
-                        "${DOOM_CPU_TOOLCHAIN_DIR}/llvm/bin/llvm-objdump"
-                        "${sim_dir}"
-                        "${output}/${flash_guest}.bin"
-                        "${slot}"
-                        ${mirror}
-                    DEPENDS
-                        ${slot_target}
-                        arty-flash-rom
-                        arty-flash-stream${suffix}-sim
-                        arty-console-preload-rom
-                        arty-console-stream${suffix}-sim
+                    ${hosted}
+                    COMMAND ${boot}
+                    DEPENDS ${flash_inputs}
                 )
+                if(mirror STREQUAL "tft")
+                    nuttx_game_check(
+                        check-${target}-offline-rtl
+                        nuttx-rtl
+                        1800
+                        COMMAND
+                            ${python}
+                            "${checks}/check_stream_offline.py"
+                            "${dump}"
+                            "${output}/${target}-offline.bin"
+                            "${sim_dir}/${runner}/app/arty_game_sim"
+                            "${sim_dir}/arty-console-preload-rom"
+                        DEPENDS ${inputs} "${output}/${target}-offline.bin"
+                    )
+                    nuttx_game_check(
+                        check-${target}-stall-rtl
+                        nuttx-rtl
+                        900
+                        CI
+                        COMMAND ${python} "${checks}/check_stream_stall.py" ${peer}
+                        DEPENDS ${inputs}
+                    )
+                    nuttx_game_check(
+                        check-${target}-slow-rtl
+                        nuttx-rtl
+                        1800
+                        COMMAND ${python} "${checks}/check_stream.py" ${peer} --mii-10
+                        DEPENDS ${inputs}
+                    )
+                    nuttx_game_check(
+                        check-nuttx-flash-stream-stopped
+                        nuttx-long
+                        3600
+                        COMMAND ${boot} stopped
+                        DEPENDS ${flash_inputs}
+                    )
+                endif()
             endforeach()
         endif()
         return()

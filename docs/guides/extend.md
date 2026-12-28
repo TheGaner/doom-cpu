@@ -18,7 +18,7 @@ Every part is declared once in a manifest. Simulation, synthesis and firmware re
 
 A SoC profile picks its stack memory with `STACK_REGION` and its program memory with `ROM_REGION`. Profiles with the same devices can share board support with `BSP`. The linker script reserves at least 2 KiB of SRAM for the stack, which sets a link budget. Measure actual call depth separately.
 
-A simulator loads its manifest on its own, so the manifest must include every block it needs.
+A simulator loads its manifest on its own, so the manifest must include every block it needs. If a test observes an internal handshake, set `SIM_PROBES` on the design to a [Verilator configuration](../../sim/arty_game/issue.vlt) that keeps the signals visible. The probe file affects simulation only.
 
 ## Add a timing knob
 
@@ -40,6 +40,12 @@ To measure knobs in sequence, add a step to a ladder in [RiscDoomLadders.cmake](
 The core owns destination registers, writeback, the PC and traps. A slow arithmetic unit holds at most one request. The core keeps the instruction in MEM until `ext_done`, and reset cancels both sides.
 
 ## Add a device
+
+For the cached SoC, declare the port in [CachedWindows.cmake](../../cmake/designs/CachedWindows.cmake) and select its [maps](../../cmake/designs/ArtyGameMap.cmake). Add its source dependency in [`_cached_map`](../../cmake/designs/ArtyGameSoc.cmake). Each map supplies one `cached_windows.vh`. Guard optional hardware with `if (DEVICE_SLOT >= 0)` and tie off the absent case. A missing port gets slot −1 and occupies no address space. Keep pin selection in the board top.
+
+Instantiate the device in [cached_soc.v](../../rtl/soc/cached_soc.v), check parameter forwarding in [ArtyGame.cmake](../../cmake/designs/ArtyGame.cmake), register its simulation and proof in the [root build](../../CMakeLists.txt) and update the [interpreter bus](../../sim/interpreter/bus.cpp) and [profiles](../../sim/interpreter/CMakeLists.txt) if guests run there. Extend the [decode proof](../../tests/rtl/arty_decode/Proof.cmake) and run the `soc-lint` suite.
+
+For the local SoC, follow these steps.
 
 1. In [RiscDoomSoc.cmake](../../cmake/designs/RiscDoomSoc.cmake), bind the block with `doom_cpu_register_soc_rtl_instances`. Give `doom_cpu_add_mmio_instance` an aligned, disjoint power-of-two window. Select it in `doom_cpu_add_soc_config`.
 2. In the [local SoC](../../rtl/soc/risc_doom_soc.v), add `ENABLE_`, `_BASE` and `_MASK` parameters. Update `SLOTS`, decode and permission vectors, `mapped`, ready, fault, read data and response selection. Tie off the disabled path so it builds without the device sources.

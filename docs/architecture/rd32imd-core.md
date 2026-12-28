@@ -4,7 +4,7 @@ The [Arty SoC](arty-a7-soc.md) runs a single-issue, in-order [RISC-DOOM core](..
 
 ## Which core is in the bitstream?
 
-[ArtyGameMap.cmake](../../cmake/designs/ArtyGameMap.cmake) selects `rd32imd-arty-ddr-btb64` for the loader and guests. The [SoC manifest](../../cmake/designs/ArtyGameSoc.cmake) uses the same profile for hardware and simulation. The LCD and headless DDR builds share this core.
+[ArtyGameMap.cmake](../../cmake/designs/ArtyGameMap.cmake) selects `rd32imd-arty-ddr-btb64-skid` for the loader and guests. The [SoC manifest](../../cmake/designs/ArtyGameSoc.cmake) uses the same profile for hardware and simulation. The LCD and headless DDR builds share this core.
 
 | Selection in [RiscDoomCore.cmake](../../cmake/designs/RiscDoomCore.cmake) | Effect |
 |---|---|
@@ -13,9 +13,10 @@ The [Arty SoC](arty-a7-soc.md) runs a single-issue, in-order [RISC-DOOM core](..
 | `rd32imd` | Adds the [D instructions](../isa/risc-doom.md#d-extension-tier-1) for fixed point, texture indexing and indexed byte reads |
 | `rd32imd-arty-ddr` | Same ISA as `rd32imd`. Inherits `load_use=interlocked` and sets `fetch_depth=5`. The ordinary RD32IMD defaults are deferred load use and depth two. |
 | `rd32imd-arty-ddr-btb64` | Adds the [64-entry branch target buffer](#optional-branch-target-buffer) to the interlocked five-credit profile. |
+| `rd32imd-arty-ddr-btb64-skid` | Adds the [one-entry fetch buffer](memory.md#micro-architecture-knobs) without changing instruction latency. |
 | `rd32imd-arty-ddr-pipelined-final` and `rd32imd-arty-ddr-btb64-pipelined-final` | [Multiplier experiments](../results/arty-multiplier.md) with the same two DDR profiles and iterative divider. |
 
-The Arty uses full forwarding, response-edge load bypass, issue-edge LSU offers, same-edge branch repair and a 64-entry branch target buffer with backward prediction on a miss. Multiply uses iterative radix-4 Booth and divide uses iterative radix-2. The pipelined multiplier and 19-stage divider belong to other profiles. `icache_index_bits=0` disables the optional cache **inside the core**. The [Arty cache](../../rtl/memory/arty_cache.v) outside it supplies the 64 KiB instruction and 32 KiB data caches.
+The Arty uses full forwarding, response-edge load bypass, issue-edge LSU offers, same-edge branch repair and a 64-entry branch target buffer with backward prediction on a miss. Multiply uses iterative radix-4 Booth and divide uses iterative radix-2. The pipelined multiplier and 19-stage divider belong to other profiles. `icache_index_bits=0` disables the optional cache **inside the core**. The [Arty cache](../../rtl/memory/line_cache.v) outside it supplies the 64 KiB instruction and 32 KiB data caches.
 
 ## From fetch to retirement
 
@@ -66,7 +67,7 @@ Reset still suppresses LSU acceptance, execution requests, queue insertion, redi
 
 * On a table miss, decode predicts an aligned backward branch or direct jump taken. EX sends a correction once, even while stalled. WB keeps a correct prediction, repairs a loop exit to PC + 4, or redirects to an unpredicted taken target. WB steering wins over a younger prediction. Fetch discards buffered words and drains older replies, including the response to any offer already held on the bus.
 * Queued taken or predicted transfers, illegal instructions and system instructions other than CSR reads block younger data issue. A WB flush suppresses new issue and clears younger packets. The LSU rejects misalignment locally. A possibly faulting access blocks subsequent data issue through its completion. This relies on the SoC honoring [`dmem_req_can_fault`](memory.md#data-reads-and-writes) for every accepted access.
-* A synchronous fault suppresses retirement and writeback, records the faulting PC, and takes priority over an interrupt. Trap entry and `tret` flush at WB and steer fetch on the next cycle. In cores using [external interrupts](../isa/risc-doom.md#external-interrupt), the handler waits for held offers and accepted work to drain. The [Arty integration](../../rtl/soc/arty_game_soc.v) ties the interrupt input low.
+* A synchronous fault suppresses retirement and writeback, records the faulting PC, and takes priority over an interrupt. Trap entry and `tret` flush at WB and steer fetch on the next cycle. In cores using [external interrupts](../isa/risc-doom.md#external-interrupt), the handler waits for held offers and accepted work to drain. The [Arty integration](../../rtl/soc/cached_soc.v) ties the interrupt input low.
 * Hardware starts at PC zero. The reset trap vector is `0x00004000`, just beyond the boot ROM. Unless software changes the vector, a fault fetches an illegal zero word there. A second fault while handling the first latches `halted` until reset. The [board loader](arty-a7-e1m1.md) requires a fresh upload after reset.
 
 ### Optional branch target buffer
@@ -77,6 +78,8 @@ The default `branch_target_buffer=0` keeps the backward-branch policy above. The
 2. **Speculation.** Fetch records the hit, direction and chosen successor in one 32-bit slot per live request. Accepting a request fixes its successor even if the table changes while memory stalls. A redirect discards the old metadata. Stale responses drain without consuming new slots.
 3. **Validation.** Decode predicts aligned direct `jal` instructions taken. A conditional branch uses the recorded direction on a hit and the backward rule on a miss. Decode checks the opcode and target against the accepted successor. EX corrects a mismatch once, before a younger instruction can advance. This also recovers from a trained PC that now holds a store, an illegal word or an indirect jump.
 4. **Resolution.** WB compares the actual outcome with the validated prediction. Older traps, interrupts and repairs take priority. Only retired conditional branches and direct jumps train the table. A simultaneous read and write of one entry returns the old contents. Reset invalidates all entries and the pending lookup without clearing the bank.
+
+On BTB cores the incoming WB packet carries its fall-through address. A nonempty queue supplies the PC before the memory reply arrives because direct completions cannot pass its head. This keeps a branch repair and the next fetch prediction from adding four twice in one cycle. The [core proof](../../tests/rtl/risc_doom/core/prove.ys.in) checks the value at the commit input for every valid packet, including queued completions. Other cores compute PC + 4 in WB.
 
 An Arty instruction fetch outside executable memory returns the illegal word zero. It cannot read a device. A squashed word cannot raise a trap. The controller proof allows arbitrary prediction metadata so correctness is independent of table accuracy. A separate check connects the real redirect and interrupt wires before the proof replaces the fetch packet. Run `check-rtl-ci` to include both Arty predictor sizes and the depth-five fetch proof.
 

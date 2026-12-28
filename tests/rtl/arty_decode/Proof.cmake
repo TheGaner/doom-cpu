@@ -3,13 +3,13 @@ include("${CMAKE_CURRENT_LIST_DIR}/../../../cmake/flows/Proof.cmake")
 block()
     set(dir "${PROJECT_BINARY_DIR}/targets/arty-decode-proof")
     set(properties "${CMAKE_CURRENT_LIST_DIR}/decode_properties.svh")
-    get_property(soc GLOBAL PROPERTY DOOM_CPU_RTL_BLOCK.arty_game_soc.SOURCES)
-    list(FILTER soc INCLUDE REGEX "/arty_game_soc[.]v$")
+    get_property(soc GLOBAL PROPERTY DOOM_CPU_RTL_BLOCK.cached_soc.SOURCES)
+    list(FILTER soc INCLUDE REGEX "/cached_soc[.]v$")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${soc}")
     file(READ "${soc}" rtl)
     string(REGEX REPLACE "\nendmodule[ \t\r\n]*$" "" body "${rtl}")
     if(body STREQUAL rtl OR body MATCHES "endmodule")
-        message(FATAL_ERROR "Expected a single arty_game_soc module ending in endmodule")
+        message(FATAL_ERROR "Expected a single cached_soc module ending in endmodule")
     endif()
     file(
         CONFIGURE
@@ -44,13 +44,13 @@ endmodule
             console-stream
             console-flash-stream
     )
-        doom_cpu_resolve_design(arty_game_soc ${config} model)
+        doom_cpu_resolve_design(cached_soc ${config} model)
         set(cells ${model_SOURCES})
         list(
             FILTER cells
             INCLUDE
             REGEX
-                "/(risc_doom_core|arty_cache|uart|arty_graphics|arty_perf|flash_reader|mii_mac|arty_boot_rom)[.]v$"
+                "/(risc_doom_core|line_cache|uart|cached_graphics|perf_counters|flash_reader|mii_mac|cached_boot_rom)[.]v$"
         )
         set(devices ${model_SOURCES})
         list(FILTER devices INCLUDE REGEX "/(irq_timer|input_levels)[.]v$")
@@ -59,21 +59,21 @@ endmodule
         if(config MATCHES "^console")
             set(console 1)
             set(device_ports
-                "connect -nounset -set f_sources interrupts.sources
-connect -nounset -set f_due interrupts.due
-connect -nounset -set f_enabled interrupts.enabled
+                "connect -nounset -set f_sources with_console.interrupts.sources
+connect -nounset -set f_due with_console.interrupts.due
+connect -nounset -set f_enabled with_console.interrupts.enabled
 connect -nounset -set f_rx console.rx_irq
 connect -nounset -set f_tx console.tx_irq
 connect -nounset -set f_error console.rx_error
-connect -nounset -set f_timer_data interrupts.req_data
-connect -nounset -set f_timer_word interrupts.req_word
-connect -nounset -set f_timer_mask interrupts.req_mask
-connect -nounset -set f_timer_write interrupts.req_write
-connect -nounset -set f_inputs_valid controls.req_valid
-connect -nounset -set f_inputs_write controls.req_write
-connect -nounset -set f_inputs_mask controls.req_mask
-connect -nounset -set f_inputs_meta controls.meta
-connect -nounset -set f_inputs_levels controls.levels"
+connect -nounset -set f_timer_data with_console.interrupts.req_data
+connect -nounset -set f_timer_word with_console.interrupts.req_word
+connect -nounset -set f_timer_mask with_console.interrupts.req_mask
+connect -nounset -set f_timer_write with_console.interrupts.req_write
+connect -nounset -set f_inputs_valid with_inputs.controls.req_valid
+connect -nounset -set f_inputs_write with_inputs.controls.req_write
+connect -nounset -set f_inputs_mask with_inputs.controls.req_mask
+connect -nounset -set f_inputs_meta with_inputs.controls.meta
+connect -nounset -set f_inputs_levels with_inputs.controls.levels"
             )
         endif()
         set(flash 0)
@@ -81,29 +81,29 @@ connect -nounset -set f_inputs_levels controls.levels"
         set(extra "")
         if(config MATCHES "^console-flash-")
             set(flash 1)
-            set(extra " c:reader")
+            set(extra " c:with_flash.reader")
             string(
                 APPEND device_ports
                 "
-connect -nounset -set f_flash_valid reader.req_valid
-connect -nounset -set f_flash_word reader.req_word"
+connect -nounset -set f_flash_valid with_flash.reader.req_valid
+connect -nounset -set f_flash_word with_flash.reader.req_word"
             )
         endif()
         if(config MATCHES "-(net|stream)$")
             set(net 1)
-            string(APPEND extra " c:mac")
+            string(APPEND extra " c:with_net.mac")
             string(
                 APPEND device_ports
                 "
-connect -nounset -set f_net_valid mac.req_valid
-connect -nounset -set f_net_word mac.req_word
-connect -nounset -set f_net_write mac.req_write
-connect -nounset -set f_net_mask mac.req_mask
-connect -nounset -set f_net_data mac.req_data"
+connect -nounset -set f_net_valid with_net.mac.req_valid
+connect -nounset -set f_net_word with_net.mac.req_word
+connect -nounset -set f_net_write with_net.mac.req_write
+connect -nounset -set f_net_mask with_net.mac.req_mask
+connect -nounset -set f_net_data with_net.mac.req_data"
             )
         endif()
         if(config MATCHES "-stream$")
-            string(APPEND device_ports "\nconnect -nounset -set f_mac_irq mac.rx_irq")
+            string(APPEND device_ports "\nconnect -nounset -set f_mac_irq with_net.mac.rx_irq")
         endif()
         list(APPEND inputs ${cells} ${model_HEADERS} ${devices})
         list(TRANSFORM model_INCLUDE_DIRS PREPEND "-I")
@@ -125,8 +125,8 @@ connect -nounset -set f_net_data mac.req_data"
             "design -reset
 read_verilog -sv -lib ${flags} \"${endpoints}\"
 read_verilog -formal -sv ${flags} \"${modules}\"
-chparam -set ${params} arty_game_soc
-hierarchy -check -top arty_game_soc
+chparam -set ${params} cached_soc
+hierarchy -check -top cached_soc
 proc
 memory_collect *sram*
 select -assert-count 4 *sram*/r:SIZE=${words} *sram*/r:WIDTH=8 %i
@@ -134,7 +134,7 @@ blackbox *sram*
 flatten
 select -assert-count 1 c:processor.core
 expose -evert c:processor.core c:cache c:video c:scratchpad c:console c:perf c:boot_rom${extra}
-cd arty_game_soc
+cd cached_soc
 connect -nounset -set f_lcd 1'b${lcd}
 connect -nounset -set f_flash 1'b${flash}
 connect -nounset -set f_net 1'b${net}

@@ -6,11 +6,11 @@
 
 using Bytes = std::vector<uint8_t>;
 
-static Bytes payload(unsigned length)
+static Bytes payload(unsigned length, unsigned bias = 0)
 {
     Bytes data(length);
     for (unsigned i = 0; i < length; ++i)
-        data[i] = length + 37 * i;
+        data[i] = length + 37 * i + bias;
     return data;
 }
 
@@ -39,8 +39,22 @@ static Bytes nibbles(Bytes packet)
 struct Bench
 {
     Vmii_mac &dut;
+    bool aligned = false;
+    Bytes packet(unsigned len) const
+    {
+        // Reusing a slot must not mask stale words from the earlier packet.
+        return payload(len, aligned ? 0x55 : 0);
+    }
     void edge(CData &clock)
     {
+        if (aligned)
+        {
+            dut.clk = dut.rx_clk = dut.tx_clk = 0;
+            dut.eval();
+            dut.clk = dut.rx_clk = dut.tx_clk = 1;
+            dut.eval();
+            return;
+        }
         clock = 0;
         dut.eval();
         clock = 1;
@@ -53,14 +67,21 @@ struct Bench
             tick(dut);
             edge(dut.rx_clk);
             edge(dut.tx_clk);
+            check(!dut.tx_en, "TX enabled while idle");
         }
     }
-    void reset()
+    void reset(unsigned tx_clocks = 0)
     {
         dut.reset = 1;
         dut.req_valid = 1;
         tick(dut);
         check(!dut.req_ready && !dut.rsp_valid, "reset cancels requests");
+        // The PHY can keep clocking throughout reset or resume after release.
+        for (unsigned i = 0; i < tx_clocks; ++i)
+        {
+            edge(dut.tx_clk);
+            check(!dut.tx_en, "TX enabled during reset");
+        }
         dut.req_valid = dut.rx_dv = dut.rx_er = dut.reset = 0;
         idle();
         check(!dut.tx_en && !dut.rsp_valid, "idle after reset");
@@ -75,7 +96,7 @@ struct Bench
         dut.req_write = write;
         dut.req_data = data;
         dut.req_mask = mask;
-        tick(dut);
+        edge(dut.clk);
         check(dut.req_ready && dut.rsp_valid && dut.rsp_fault == fault,
               "MMIO response");
         dut.req_valid = 0;
@@ -101,7 +122,7 @@ struct Bench
 
     void read(unsigned len)
     {
-        const auto data = payload(len);
+        const auto data = packet(len);
         check(access(0) == len, "RX length without FCS");
         access(1, false, 0, true, 7);
         uint32_t word = 0;
@@ -118,7 +139,7 @@ struct Bench
 
     void queue(unsigned len)
     {
-        auto data = payload(len);
+        auto data = packet(len);
         data.resize((len + 3) & ~3u, 0xff);
         check(access(2) == 1, "TX space");
         for (unsigned i = 0; i < len; i += 4)
@@ -138,7 +159,7 @@ struct Bench
     void dma(unsigned len)
     {
         check(dut.dma_space, "DMA slot available");
-        auto data = payload(len);
+        auto data = packet(len);
         // Match scanout's random access. The header is filled last.
         for (unsigned i = len; i > 0; i -= 4)
         {
@@ -147,7 +168,7 @@ struct Bench
             for (unsigned j = 0; j < 4; ++j)
                 dut.dma_data |= uint32_t(data[i - 4 + j]) << (8 * j);
             dut.dma_put = 1;
-            tick(dut);
+            edge(dut.clk);
         }
         dut.dma_put = 0;
         dut.dma_length = len;
@@ -159,7 +180,7 @@ struct Bench
 
     void transmit(unsigned len, unsigned min_gap = 0)
     {
-        auto data = payload(len);
+        auto data = packet(len);
         if (len < 60)
             data.resize(60);
         unsigned gap = 0;
@@ -191,7 +212,7 @@ int main(int argc, char **argv)
     VerilatedContext context;
     Vmii_mac dut(&context);
     Bench b{dut};
-    b.reset();
+    b.reset(4);
     b.access(0, true, 1, true);
     b.access(1, true, 1, true);
     b.access(1, false, 0, true);
@@ -201,6 +222,14 @@ int main(int argc, char **argv)
     b.access(2, true, 1515, true);
 
     auto frame = nibbles(payload(60));
+    // A new run of 5s before the delimiter cannot repair a damaged preamble.
+    auto damaged = frame;
+    damaged[7] = 0;
+    b.receive(damaged);
+    check(!dut.rx_irq && b.access(0) == 0, "RX accepted a damaged preamble");
+    b.receive(frame);
+    b.read(60);
+
     b.receive(frame, 3);
     b.receive(frame, 15);
     b.receive(frame, 29);
@@ -215,11 +244,22 @@ int main(int argc, char **argv)
     b.receive(frame);
     check(b.access(0) == 0, "RX rejects errors and malformed frames");
 
+    // A dropped fifth frame must not overwrite any unread slot.
+    for (unsigned i = 60; i <= 64; ++i)
+        b.receive(nibbles(payload(i)));
+    for (unsigned i = 60; i <= 63; ++i)
+        b.read(i);
+    check(!dut.rx_irq && b.access(0) == 0, "RX published a fifth frame");
+
     for (unsigned i = 60; i <= 63; ++i)
         b.receive(nibbles(payload(i)));
     b.receive(nibbles(payload(70)), -1, true);
     for (unsigned i = 61; i <= 63; ++i)
+    {
+        check(dut.rx_irq, "RX interrupt while descriptors remain");
         b.read(i);
+        check(dut.rx_irq == (i != 63), "RX interrupt at release reply");
+    }
     check(b.access(0) == 0, "full at SFD discards entire frame");
     b.receive(nibbles(payload(1514)));
     b.read(1514);
@@ -241,7 +281,7 @@ int main(int argc, char **argv)
         b.edge(dut.tx_clk);
     }
     check(dut.tx_en, "reset during TX");
-    b.reset();
+    b.reset(4);
     b.queue(60);
     b.transmit(60);
     b.receive(nibbles(payload(60)));
@@ -270,6 +310,18 @@ int main(int argc, char **argv)
         b.edge(dut.tx_clk);
     check(dut.tx_en, "reset while DMA and CPU own slots");
     b.reset();
+    b.dma(568);
+    b.transmit(568);
+#endif
+    // Coincident edges let the idle reader see a write to its slot.
+    // No such read is usable until the descriptor crosses the FIFO.
+    b.reset();
+    b.aligned = true;
+    b.queue(60);
+    b.transmit(60);
+    b.receive(nibbles(b.packet(60)));
+    b.read(60);
+#ifdef CACHED_STREAM
     b.dma(568);
     b.transmit(568);
 #endif

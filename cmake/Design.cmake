@@ -38,7 +38,7 @@ function(doom_cpu_add_design)
         PARSE_ARGV 0
         DESIGN
         ""
-        "NAME;ROOT;TOP;HDL;SIM_TESTS;SIM_VIEWER;SIM_APP"
+        "NAME;ROOT;TOP;HDL;SIM_TESTS;SIM_VIEWER;SIM_APP;SIM_PROBES"
         ""
     )
     if(
@@ -61,7 +61,7 @@ function(doom_cpu_add_design)
     foreach(field IN ITEMS ROOT TOP HDL)
         set_property(GLOBAL PROPERTY "${key}.${field}" "${DESIGN_${field}}")
     endforeach()
-    foreach(field IN ITEMS SIM_TESTS SIM_VIEWER SIM_APP)
+    foreach(field IN ITEMS SIM_TESTS SIM_VIEWER SIM_APP SIM_PROBES)
         _doom_cpu_absolute_paths(path ${DESIGN_${field}})
         set_property(GLOBAL PROPERTY "${key}.${field}" "${path}")
     endforeach()
@@ -106,6 +106,7 @@ function(doom_cpu_add_design_config)
     if(NOT DEFINED CONFIG_ROM_PROFILE)
         set(CONFIG_ROM_PROFILE "${CONFIG_NAME}")
     endif()
+    set_property(GLOBAL APPEND PROPERTY "${design_key}.CONFIGS" "${CONFIG_NAME}")
     set_property(GLOBAL PROPERTY "${key}.ROM_PROFILE" "${CONFIG_ROM_PROFILE}")
     set_property(GLOBAL PROPERTY "${key}.DEPENDS" "${CONFIG_DEPENDS}")
     set_property(GLOBAL PROPERTY "${key}.DEFINES" "${CONFIG_DEFINES}")
@@ -164,7 +165,7 @@ function(doom_cpu_resolve_design design config output)
     foreach(
         field
         IN
-        ITEMS TOP HDL MANIFEST SIM_TESTS SIM_VIEWER SIM_APP
+        ITEMS TOP HDL MANIFEST SIM_TESTS SIM_VIEWER SIM_APP SIM_PROBES
     )
         get_property(value GLOBAL PROPERTY "${design_key}.${field}")
         set(${output}_${field} "${value}" PARENT_SCOPE)

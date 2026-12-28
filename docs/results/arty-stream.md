@@ -2,6 +2,31 @@
 
 The clocks are 65 MHz CPU, 83⅓ MHz DDR and 25 MHz graphics. Rates above 35 FPS describe unpaced TP1 throughput. The interactive guest runs at 35 tics/s. Hashes below are SHA-256 prefixes.
 
+## TFT cable recovery on the board, 2026-12-28 UTC
+
+The [seed 6 TFT build](#registered-interrupt-and-fetch-buffer) ran in FPGA SRAM with configuration `45053ceaa27b` and guest `75bb84f4c37f`. The UART loader at `fbf9331` uploaded and verified 4,906,432 bytes in 115.59 s. Receipt `973b3f5d7964` records the panel check. Flash stayed unchanged. This test covered the TFT only and did not exercise power-on boot.
+
+The operator confirmed matching pictures and controls before disconnect. When testing BTN2 and BTN3 with Ethernet unplugged, the operator reported that “the shield keeps moving and turns”. Local play continued through both outages. The viewer recovered twice without a reset. It showed zero skips at frame 2,606 before the first pull.
+
+| Cable pull | Mac link down | Last frame / skips | Recovered frame / skips | Viewer FPS |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | ~29 s | 7,054 / 11 | 7,487 / 7 | 35.0 |
+| 2 | ~34 s | 8,076 / 7 | 8,252 / 0 | 35.0 |
+
+The Mac sampled link state once per second and negotiated 100 Mb/s full duplex each time. The browser retained its last counters during each outage. Recovered values are samples after playback resumed. Skips restart with each connection and exclude the outage.
+
+## Network startup failures in RTL simulation
+
+Standalone guest `2b60df334a79` releases partially opened sockets and skips remote input if setup fails. Control flow and diagnostics changed the linked image from `890aa5ac3c99` by −60 bytes. The [test link](../../tests/firmware/nuttx_doom-offline.c) adds fault injection to the same objects. With either socket, either bind, listen or Ethernet registration forced to fail, each boot displayed five game pictures at the TFT pins. The first matched native E1M1. No socket remained open from the failed setup.
+
+On the normal path, all 116 complete mirror pictures agreed across TFT and Ethernet, including reconnect. The number captured during disconnect depends on when the guest closes the session. The changed executable also shifts instruction placement. A menu tap changed picture 2 after 2,455,133 CPU clocks (37.77 ms). The short simulated DEMO1 comparison matched all 256 native digests in each run and all 255 transmitted pictures and palettes after warm-up.
+
+## Transmit stalls in RTL simulation
+
+With guest `890aa5ac3c99`, the [stalled-link test](../../tests/firmware/check_stream_stall.py) stopped MII TX after ten packets. RX continued to deliver controls. Two distinct pictures completed at the TFT pins during the pause. Picture 5 resumed on Ethernet and matched the TFT without reconnecting.
+
+At 10 Mb/s the TFT and Ethernet each averaged 17.36 FPS over five intervals after attachment. The menu tap changed picture 2 after 112.10 ms on the wire. Run `check-nuttx-doom-stream-slow-rtl` to compare six pictures with and without the tap.
+
 ## Local play without a viewer
 
 The [cold boot test](../../tests/firmware/check_stream_boot.py) reproduced the fault in RTL simulation with guest `2b0a971d74bc`. Six calls to the input service left the TFT on its startup bars. Guest `890aa5ac3c99` adds 132 bytes to process the handshake during play and defer template writes until an idle frame. The slot now contains 1,226,670 words including its header.
@@ -94,6 +119,115 @@ With Ethernet disconnected, the first reset left DONE low and the initial power 
 
 ## FPGA timing
 
+### Registered interrupt and fetch buffer
+
+At `dc2c2a7`, Pico passed the [routing criteria](#six-reset-copies-and-router-settings) with 3/8 overall and 2/5 on seeds 4–8. **TFT missed the repeatability target** with 2/8 and 1/5. We kept the same clocks, constraints and ripup settings for all 16 trials.
+
+Both builds use seed 6. It cleared the 66.3 MHz margin on both panels and reproduced both route reports byte for byte during packaging. The Pico configuration `2cffa892b80e` reached 68.41 MHz and the TFT configuration `45053ceaa27b` reached 66.55 MHz in routing. Both passed the DDR, graphics, MII, crossing and bitstream checks. The CPU still runs at 65 MHz. The [TFT cable test](#tft-cable-recovery-on-the-board-2026-12-28-utc) used this configuration. The Pico seed 6 build has not run on the board.
+
+The frequency comparison uses `63c8301` as the baseline.
+
+| Panel | Passes before → after | Mean CPU MHz before → after | Change (MHz) | Standard error (MHz) |
+| --- | --- | --- | ---: | ---: |
+| Pico | 3 → 3 | 65.04 → 64.81 | −0.23 | 0.97 |
+| TFT | 2 → 2 | 63.61 → 63.78 | +0.17 | 0.79 |
+
+The changes are smaller than the standard error of the two means' difference, treating the builds as independent samples. Even with the buffer disabled, equivalent logic mapped to 41 fewer LUTs on Pico and 60 fewer on TFT. We cannot attribute a frequency change to either edit. Seven of eight Pico critical CPU paths ran through decode. Six of eight TFT paths started at the writeback class or operation.
+
+| Panel | IRQ only (`b984eba`) | With buffer | LUTs before → after | Flip-flops before → after |
+| --- | --- | --- | ---: | ---: |
+| Pico | `d39d8f12365a` | `57c080b33018` | 14,712 → 14,796 | 9,186 → 9,285 |
+| TFT | `f337ca85f2a2` | `51e50c92fdc3` | 14,674 → 14,720 | 9,192 → 9,291 |
+
+These are synthesis counts for the named netlists. Block RAM and DSP counts stayed fixed. With guest `e4ee98903ea5`, both 255-interval RTL simulations matched the IRQ-only build byte for byte in the frame profiles, event logs and MII captures.
+
+Routed MHz for the buffered build. A star marks a miss.
+
+| Panel | Seed | CPU | DDR | Graphics | MII RX | MII TX |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pico | 1 | 62.49* | 101.91 | 41.03 | 164.91 | 97.76 |
+| Pico | 2 | 67.11 | 86.63 | 41.99 | 129.45 | 93.67 |
+| Pico | 3 | 63.82* | 97.66 | 40.80 | 175.07 | 101.75 |
+| Pico | 4 | 63.65* | 100.14 | 40.40 | 149.88 | 90.74 |
+| Pico | 5 | 62.38* | 94.07 | 37.38 | 168.46 | 91.37 |
+| Pico | 6 | 68.41 | 97.67 | 38.20 | 155.28 | 100.96 |
+| Pico | 7 | 67.38 | 88.58 | 41.20 | 170.01 | 92.14 |
+| Pico | 8 | 63.25* | 97.19 | 40.08 | 153.92 | 102.13 |
+| TFT | 1 | 65.84 | 92.17 | 41.67 | 178.19 | 94.52 |
+| TFT | 2 | 63.63* | 89.52 | 40.09 | 132.00 | 95.11 |
+| TFT | 3 | 64.09* | 95.04 | 37.32 | 165.65 | 83.56 |
+| TFT | 4 | 62.24* | 96.53 | 40.38 | 179.15 | 98.04 |
+| TFT | 5 | 62.94* | 82.88* | 42.06 | 171.79 | 88.19 |
+| TFT | 6 | 66.55 | 89.43 | 41.12 | 172.38 | 94.46 |
+| TFT | 7 | 62.97* | 94.78 | 40.03 | 169.15 | 101.84 |
+| TFT | 8 | 62.02* | 97.09 | 38.99 | 148.77 | 99.75 |
+
+### Six reset copies and router settings
+
+At `63c8301` we split the performance reset, simplified the palette and UART counters and selected the fall-through PC earlier. We held the Pico (`4a421276f726`) and TFT (`a23c68e2ab09`) netlists and constraints fixed. The table gives routed MHz. A star marks a miss. No image was packaged.
+
+The first three seeds on both panels ranked four nextpnr settings by mean CPU frequency. We included misses and scored a 20-minute timeout as zero.
+
+| Setting | Heap weight / exponent | Alternate weights | Timing ripup | Pico CPU 1–3 | TFT CPU 1–3 | Mean MHz |
+|---|---|---|---|---|---|---:|
+| previous | 40 / 4 | yes | no | timeout, 59.18*, 66.23 | 54.13*, 56.05*, 60.82* | 49.40 |
+| stock | 10 / 2 | no | no | 59.40*, 60.32*, 59.18* | 63.81*, 56.44*, 62.72* | 60.31 |
+| medium | 20 / 3 | yes | no | 60.13*, 62.46*, 64.98* | 60.85*, 58.65*, 54.29* | 60.23 |
+| ripup | 30 / 4 | yes | yes | 64.41*, 64.57*, 63.57* | 66.16, 64.18*, 63.03* | 64.32 |
+
+The five completed runs at the previous setting averaged 59.28 MHz. Stock TFT seed 1 reached 82.23 MHz on DDR. All three DDR misses in the study also missed CPU timing.
+
+We selected ripup before running seeds 4–8. Each panel needed three passes overall, two on the five fresh seeds and one fresh pass at or above 66.3 MHz on the CPU. A pass requires all five clocks and the crossing checks. Pico cleared all three criteria with 3/8 overall, 3/5 fresh and a peak of 67.77 MHz. TFT fell short with 2/8, 1/5 and 65.43 MHz on its one fresh pass.
+
+| Panel at ripup | Seed | CPU | DDR | Graphics | MII RX | MII TX |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pico | 1 | 64.41* | 92.35 | 39.73 | 149.34 | 96.96 |
+| Pico | 2 | 64.57* | 99.45 | 40.71 | 166.50 | 87.67 |
+| Pico | 3 | 63.57* | 92.79 | 42.06 | 158.18 | 100.42 |
+| Pico | 4 | 65.39 | 100.72 | 41.12 | 156.76 | 95.72 |
+| Pico | 5 | 64.44* | 83.02* | 41.11 | 154.11 | 99.81 |
+| Pico | 6 | 64.54* | 95.57 | 42.46 | 168.10 | 99.86 |
+| Pico | 7 | 67.77 | 99.18 | 40.85 | 178.19 | 83.67 |
+| Pico | 8 | 65.62 | 90.66 | 38.67 | 176.65 | 101.17 |
+| TFT | 1 | 66.16 | 97.93 | 36.85 | 181.92 | 91.42 |
+| TFT | 2 | 64.18* | 97.51 | 39.30 | 172.92 | 89.56 |
+| TFT | 3 | 63.03* | 96.61 | 43.44 | 166.09 | 97.34 |
+| TFT | 4 | 62.85* | 88.01 | 40.02 | 164.18 | 84.14 |
+| TFT | 5 | 65.43 | 95.16 | 42.00 | 185.70 | 106.84 |
+| TFT | 6 | 62.44* | 96.81 | 38.95 | 168.69 | 97.93 |
+| TFT | 7 | 62.99* | 93.08 | 40.47 | 161.16 | 100.42 |
+| TFT | 8 | 61.81* | 82.78* | 39.38 | 147.45 | 96.14 |
+
+### Registered fall-through and five reset copies
+
+At `9059dbc` the first three placements passed twice on Pico and once on TFT. The two slowest CPU paths ran from address decode to the palette RAM on Pico and from the shared local reset into request acceptance on TFT. We stopped this trial after seed 3 to address both paths. Values are routed MHz. A star marks a miss. These trials produced timing reports only.
+
+| Netlist | Panel | Seed | CPU | DDR | Graphics | MII RX | MII TX |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `189fb0ffea42` | Pico | 1 | 69.26 | 94.77 | 42.86 | 170.01 | 91.75 |
+| | | 2 | 69.09 | 103.87 | 42.23 | 166.56 | 86.15 |
+| | | 3 | 57.33* | 95.46 | 40.39 | 172.56 | 91.23 |
+| `97f6b13e5723` | TFT | 1 | 63.79* | 97.19 | 35.32 | 144.01 | 81.66 |
+| | | 2 | 65.63 | 97.00 | 38.83 | 154.51 | 100.82 |
+| | | 3 | 53.01* | 91.99 | 41.04 | 157.51 | 102.20 |
+
+### Independent display write enables
+
+The bridge at source SHA-256 `db26793f0f3f` decodes CONFIG, PALETTE and PRESENT in parallel. A Yosys comparison against `c692b56` found identical outputs, child ports and register inputs for all eight combinations of panel type and TP1 enable. The earlier display path was no longer the longest path in these six routes. All three Pico attempts missed 65 MHz, so this revision was dropped from the timing study. Neither image was packaged.
+
+| Netlist | Panel | Seed | CPU | DDR | Graphics | MII RX | MII TX |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `a0d2c85833bc` | Pico | 1 | 60.44* | 88.94 | 40.62 | 150.83 | 101.98 |
+| | | 2 | 61.27* | 96.07 | 43.47 | 145.69 | 92.06 |
+| | | 3 | 62.52* | 94.13 | 44.92 | 137.61 | 95.92 |
+| `78c94490f09e` | TFT | 1 | 60.55* | 92.41 | 39.10 | 154.58 | 89.18 |
+| | | 2 | 67.87 | 91.68 | 39.41 | 156.96 | 94.61 |
+| | | 3 | 64.14* | 97.33 | 37.05 | 140.63 | 82.82 |
+
+Values are routed MHz. A star marks a missed target. Both seed 1 runs were repeated after a file output error. All ten reported rates matched.
+
+### Earlier placements
+
 The [stream target](../../CMakeLists.txt) uses 120 RAMB36 and 20 RAMB18 blocks, equivalent to 130 of 135 full blocks. All rows use the same constraints. Values are routed MHz. A star marks a clock that missed its target. Both MII clocks passed 25 MHz on every route.
 
 | Netlist | Change | Seed | CPU | DDR | Graphics | MII RX | MII TX |
@@ -167,3 +301,16 @@ With the HSD gamma tables, seed 2 (`22becfabfe15`) passed all clock, crossing, D
 With local play, TFT seed 12 was the sole passing shield route. Its CPU margin was 0.06 MHz. Seed 3 stopped after ten minutes in placement and produced no timing report. Pico seeds 7 and 8 passed. Seed 7 had more CPU margin. Both selected configurations (TFT `f5cb1d8b453d`, Pico `4f9b57f8eb2f`) reproduced byte for byte through the standard build and passed all crossing, DDR pin and 9,448 configuration frame checks. Both retained boot ROM `af4df3d16c5a` and the same block RAM count.
 
 Netlists from `4e6b7a026551` onward implement the corrected checksum. Earlier runs emitted `0000` on frame 641 part 16 and frame 829 part 0. Both now carry `ffff` and pass independent UDP validation. [The RTL regression](../../tests/rtl/indexed_scanout/indexed_scanout_test.cpp) forces that case directly.
+
+## Portable memory maps
+
+Local Yosys synthesis of the shared RAM revision (SHA-256 prefixes `e7d7d42b3fa5` for [RAM](../../rtl/memory/dual_clock_ram.v), `9f6c8b7e5de6` for the [MAC](../../rtl/peripherals/ethernet/mii_mac.v)). The generic estimate excludes declared macros and counts the 256-byte stream UART receive queue as logic. ECP5 mapping uses the actual arrays and boot ROM.
+
+| Profile | Macro bits | Generic logic cells | Arrays over 4,096 bits mapped to RAM | ECP5 RAM blocks | LUT4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `boot` | 3,591,616 | 63,013 | 43 | 235 | 11,146 |
+| `lcd-boot` | 4,124,096 | 64,909 | 44 | 269 | 11,645 |
+| `console-flash-stream` | 4,255,168 | 76,940 | 47 | 278 | 12,982 |
+| `console-flash-stream-tft` | 4,255,168 | 76,993 | 47 | 278 | 12,746 |
+
+All four exceed the ECP5-85’s 208 blocks. These checks establish memory inference only. No ECP5 placement, timing or hardware result is claimed. Reproduce with the [port checks](../architecture/portability.md#bring-up-a-port).

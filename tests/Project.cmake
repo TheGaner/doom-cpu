@@ -250,6 +250,7 @@ if(TARGET nuttx-test-inputs)
     add_dependencies(check-project nuttx-test-inputs)
 endif()
 get_property(rtl_proofs GLOBAL PROPERTY DOOM_CPU_RTL_PROOFS)
+get_property(proof_logs GLOBAL PROPERTY DOOM_CPU_RTL_PROOF_LOGS)
 add_dependencies(
     check-project
     interpreter-test-inputs
@@ -305,9 +306,36 @@ set_tests_properties(
 
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/SocLint.cmake")
 
+# The timer tests also verilate two cores. Configure with their current
+# options before Ninja can regenerate either model using the old defines.
+include("${CMAKE_CURRENT_LIST_DIR}/rtl/irq_timer/Profiles.cmake")
+foreach(profile IN LISTS IRQ_BOUNDARY_PROFILES)
+    get_target_property(inputs risc-doom-core-${profile}-sim DOOM_CPU_MODEL_INPUTS)
+    ExternalProject_Add_StepDependencies(irq-timer-sim configure "${inputs}")
+endforeach()
+
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(
+    NAME build.proof-times
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_LIST_DIR}/rtl/check_proof_times.py"
+)
+set_property(TEST build.proof-times PROPERTY LABELS "host;rtl-ci")
+block()
+    ExternalProject_Get_Property(verilator INSTALL_DIR)
+    add_test(
+        NAME build.verilator-sources
+        COMMAND
+            "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_LIST_DIR}/cmake/verilator-model/check.py"
+            "${CMAKE_COMMAND}" "${PROJECT_BINARY_DIR}/targets/verilator-model-test"
+            "-DCMAKE_BUILD_TYPE:STRING=Release" "-Dverilator_DIR:PATH=${INSTALL_DIR}"
+            "-DCMAKE_CXX_COMPILER:FILEPATH=${CMAKE_CXX_COMPILER}"
+            "-DCMAKE_OSX_SYSROOT:STRING=${CMAKE_OSX_SYSROOT}"
+    )
+    set_property(TEST build.verilator-sources PROPERTY LABELS rtl-ci)
+endblock()
+
 # The RTL job has no submodules, guest tools or physical platform. Build
 # every eligible provider before asking CTest which tests it registered.
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
 get_property(rtl_simulations GLOBAL PROPERTY DOOM_CPU_RTL_CI_SIMULATIONS)
 # Use the same labels for discovery and the audit. Only registered providers
 # may contribute nested RTL suites, even in an incremental build.
@@ -331,7 +359,7 @@ add_custom_target(
     check-rtl-ci
     COMMAND
         "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_LIST_DIR}/rtl/check_ci.py"
-        "${CMAKE_CTEST_COMMAND}" "${rtl_selection}" ${providers}
+        "${CMAKE_CTEST_COMMAND}" "${rtl_selection}" ${providers} --proof-logs ${proof_logs}
     DEPENDS verilator ${rtl_simulations} ${rtl_proofs}
     USES_TERMINAL
     VERBATIM
@@ -345,15 +373,11 @@ block()
         message(FATAL_ERROR "Missing or invalid branch_target_buffer for ${ARTY_GAME_CPU}")
     endif()
     set(btb_entries "${CMAKE_MATCH_1}")
-    doom_cpu_resolve_design(arty_game_soc lcd-boot portable)
-    add_test(
-        NAME synthesis.cached.boundary
-        COMMAND
-            "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_LIST_DIR}/cmake/check_cached_sources.py"
-            ${portable_SOURCES}
-    )
-    set_property(TEST synthesis.cached.boundary PROPERTY LABELS "host;arty-ci")
-    foreach(config IN ITEMS boot lcd-boot)
+    get_property(configs GLOBAL PROPERTY DOOM_CPU_CACHED_ESTIMATES)
+    set(sources "")
+    foreach(config IN LISTS configs)
+        doom_cpu_resolve_design(cached_soc ${config} portable)
+        list(APPEND sources ${portable_SOURCES})
         set(target "arty-${config}-logic-estimate")
         add_test(
             NAME synthesis.cached.${config}
@@ -364,7 +388,6 @@ block()
                 "$<TARGET_PROPERTY:${target},DOOM_CPU_ESTIMATE_STATS>" "${btb_entries}"
         )
         set_property(TEST synthesis.cached.${config} PROPERTY LABELS arty-ci)
-        add_dependencies(check-project "${target}")
         set(mapping "arty-${config}-ecp5-map")
         add_test(
             NAME synthesis.cached.${config}.ecp5
@@ -374,9 +397,17 @@ block()
             WORKING_DIRECTORY "${PROJECT_BINARY_DIR}/targets/${mapping}"
         )
         set_property(TEST synthesis.cached.${config}.ecp5 PROPERTY LABELS arty-ci)
-        add_dependencies(check-project "${mapping}")
-        add_dependencies(arty-ci-inputs "${mapping}")
+        add_dependencies(check-project "${target}" "${mapping}")
+        add_dependencies(arty-ci-inputs "${target}" "${mapping}")
     endforeach()
+    list(REMOVE_DUPLICATES sources)
+    add_test(
+        NAME synthesis.cached.boundary
+        COMMAND
+            "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_LIST_DIR}/cmake/check_cached_sources.py"
+            ${sources}
+    )
+    set_property(TEST synthesis.cached.boundary PROPERTY LABELS "host;arty-ci")
     add_test(
         NAME synthesis.cached.reject
         COMMAND
@@ -384,6 +415,8 @@ block()
             "$<TARGET_PROPERTY:arty-lcd-boot-logic-estimate,DOOM_CPU_ESTIMATE_HIERARCHY>"
             "$<TARGET_PROPERTY:arty-lcd-boot-logic-estimate,DOOM_CPU_ESTIMATE_STATS>"
             "${btb_entries}"
+            "$<TARGET_PROPERTY:arty-console-flash-stream-logic-estimate,DOOM_CPU_ESTIMATE_HIERARCHY>"
+            "$<TARGET_PROPERTY:arty-console-flash-stream-logic-estimate,DOOM_CPU_ESTIMATE_STATS>"
     )
     set_property(TEST synthesis.cached.reject PROPERTY LABELS arty-ci)
     get_property(base GLOBAL PROPERTY DOOM_CPU_CORE_LADDERS.history.BASE)
@@ -444,7 +477,12 @@ add_test(
         "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_LIST_DIR}/cmake/check_suites.py"
         "${CMAKE_CTEST_COMMAND}" ${host_labels} ${rtl_labels} ${guest_labels} ${nuttx_labels}
 )
-set_property(TEST build.test-suites PROPERTY LABELS "host;rtl-ci;guest-ci")
+set(timed_labels ${guest_labels} ${nuttx_labels} nuttx-rtl nuttx-long)
+list(JOIN timed_labels "," timed_suites)
+set_tests_properties(
+    build.test-suites
+    PROPERTIES LABELS "host;rtl-ci;guest-ci" ENVIRONMENT "DOOM_CPU_TIMED_LABELS=${timed_suites}"
+)
 
 add_custom_target(
     check-guest-ci
@@ -471,6 +509,17 @@ foreach(test IN LISTS root_tests)
     get_property(labels TEST "${test}" PROPERTY LABELS)
     if(NOT labels)
         set_property(TEST "${test}" PROPERTY LABELS host)
+    endif()
+    # Short guest checks default to a minute. Longer budgets belong with
+    # the workload. The suite audit also sees separately built simulators.
+    get_property(bounded TEST "${test}" PROPERTY TIMEOUT SET)
+    if(NOT bounded)
+        foreach(label IN LISTS labels)
+            if(label IN_LIST timed_labels)
+                set_property(TEST "${test}" PROPERTY TIMEOUT 60)
+                break()
+            endif()
+        endforeach()
     endif()
 endforeach()
 add_custom_target(

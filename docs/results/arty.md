@@ -2,17 +2,63 @@
 
 The board measurements below belong to the image and guest versions listed in each entry. See the [TP1 software comparison](arty-demo1-software.md) for the renderer changes and the [frame-time comparison](arty-frame-time.md) for earlier design choices and measurements.
 
-The [December 23–24 DEMO1 archive](arty-demo1-2026-12-23-24.json) preserves the 23 structured receipts behind these tables. Match the table prefix to `receipt_sha256`, the hash of the original private JSON bytes. The extracts omit serial ports, device identifiers, local paths and game data. The seven earliest receipts lack hardware hashes, even where the notes identify a likely image. The separate [BTN0 observation](#lcd-replay-with-btn0) came from a passive UART log and has no structured receipt. In the tables, verification times come from host logs. Only timed receipts include elapsed time.
-
-The 16 later receipts distinguish the FPGA packaging checkout (`git_commit`, `git_dirty`) from the playback checkout (`playback_commit`, `playback_dirty`). Four runs used images packaged at `114a1ec` with guests played at `6470bfe`. The extracts omit untracked file lists, target names and routed clock tables.
-
-Each `checkpoint_sha256` entry hashes an available raw frame. We recovered 44 of 45 files. The prototype receipt `1903dbf242a3` records the final hash in `frame_sha256`, but its frame file was missing, so its checkpoint is null. No replacement was generated. Verification checked all 5,026 digests. Timing checked the final frame and measured 5,025 intervals. Only the headless run with a counter trace has a separate `frame_clocks` measurement.
-
-`panel_visibility` is the receipt's observation. Null means the field was absent, and `unknown` means no observation was recorded. `panel_in_notes` preserves the separate early observations from the [LCD test notes](arty-games.md#lcd-playback). See [earlier runs](#earlier-runs) for the two LCD runs that measured the same rounded rate with different visual outcomes.
-
 ## NuttX Ethernet game
 
 See the [indexed video results](arty-stream.md) for routed timing, board playback, input response and the simulated CPU cost of streaming.
+
+## Cached game and console timing
+
+These are routed estimates in MHz for the RTL at `5be9a28`. Netlists use SHA-256 prefixes. We tried the registered seed at timing weight 40 first. After a miss (\*) we used timing weight 30 with timing-driven ripup, trying seeds 6, 1, 2 and 3 in order until the first pass or the cutoff. The build selects the passing settings where available. CPU, DDR and graphics still require 65, 83⅓ and 25 MHz. Each MII clock requires 25 MHz.
+
+| Image | Netlist | Placement | CPU | DDR | Graphics | MII RX | MII TX |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `flash` | `2a7b8daf0565` | 2* | 59.73 | 87.44 | 40.98 | — | — |
+| `flash` | `2a7b8daf0565` | ripup 6 | 67.78 | 93.46 | 38.68 | — | — |
+| `game` | `78eaaf7ea5f4` | 4* | 60.50 | 93.76 | 44.70 | — | — |
+| `game` | `78eaaf7ea5f4` | ripup 6* | 64.09 | 84.62 | 40.65 | — | — |
+| `game` | `78eaaf7ea5f4` | ripup 1* | 62.05 | 85.15 | 39.04 | — | — |
+| `game` | `78eaaf7ea5f4` | ripup 2* | 64.23 | 90.82 | 43.09 | — | — |
+| `game` | `78eaaf7ea5f4` | ripup 3* | No report | — | — | — | — |
+| `lcd` | `9ca5b4aa9e16` | 4* | 62.53 | 98.43 | 41.25 | — | — |
+| `lcd` | `9ca5b4aa9e16` | ripup 6* | 64.14 | 86.46 | 37.47 | — | — |
+| `lcd` | `9ca5b4aa9e16` | ripup 1* | 64.05 | 97.55 | 42.20 | — | — |
+| `lcd` | `9ca5b4aa9e16` | ripup 2* | 64.20 | 87.90 | 35.17 | — | — |
+| `lcd` | `9ca5b4aa9e16` | ripup 3 | 65.52 | 93.31 | 39.26 | — | — |
+| `console` | `a5a2f50100af` | 4* | 56.52 | 84.65 | 40.38 | — | — |
+| `console` | `a5a2f50100af` | ripup 6* | No report | — | — | — | — |
+
+“No report” means the routing window ended before a timing estimate was available.
+
+We found no passing route on this RTL for `game` and `console`. Existing settings remain in place.
+
+`flash-net` (`209b403f87f2`), `console-net` (`d2703bb47c33`), and `console-lcd` (`ffad19b9c024`) were not routed on this RTL before the cutoff.
+
+## Bring-up image timing
+
+At `e6752f7`, all four CPU bring-up images used direct fetch and passed on their registered seeds. The lights netlist and constraints matched the existing route. The standalone DDR3 test needed seed 3 to meet 83⅓ MHz. These are routed estimates in MHz, with a star for each miss.
+
+| Image | Netlist SHA-256 prefix | Seeds | Routed MHz |
+| --- | --- | --- | --- |
+| Lights | `4960f3ff8d36` | default | 359.71 |
+| DDR3 | `c6992d4f866f` | 4, 1, 2, 3 | 81.75*, 79.47*, 81.94*, 83.56 |
+| RD32I | `e92e022db8ca` | default | 59.51 |
+| Pixels | `334ed6469eee` | 9 | 69.11 |
+| RD32IMD | `cb4738a6cc27` | 8 | 69.41 |
+| TP1 | `5d31c03f82e9` | 9 | 43.78 |
+
+Earlier trials are listed in seed order. All four DDR3 reports were identical before and after the UART update in `05d0786`. Pixels seed 9 on `6c49d69c96f1` tied the router's clock constraint exactly and failed with zero slack.
+
+| Image | Netlist SHA-256 prefix | Seeds | Routed MHz |
+| --- | --- | --- | --- |
+| DDR3 | `4a19abf32429` | 4, 1, 2, 3 | 81.75*, 79.47*, 81.94*, 83.56 |
+| RD32I | `299aea82f372` | default | 54.23 |
+| RD32I | `b380fe37e397` | default | 58.46 |
+| Pixels | `2ce3fdb09d37` | 9, 1 | 61.27*, 67.73 |
+| Pixels | `6c49d69c96f1` | 9, 1 | 65.00*, 65.70 |
+| RD32IMD | `587d57d33076` | 8, 1, 2, 3 | 55.01*, 60.49*, 59.57*, 65.78 |
+| RD32IMD | `5ef2167e018e` | 8 | 68.06 |
+| TP1 | `9cc6bcea2478` | 9 | 42.74 |
+| TP1 | `7fd54c2c8fc4` | 9 | 42.68 |
 
 ## NuttX Ethernet shell
 
@@ -147,6 +193,16 @@ were `dff3891ece7a` and `5586aa228a75`. Both matched after rebuilding at
 Headless seed 1 also missed at 59.74 MHz on
 `b473a2db` before the graphics mask change and on `8c4a712b` afterward.
 The earlier successful seed 1 image used a different netlist, `1d8c0bbf`.
+
+## Reading the DEMO1 receipts
+
+The [December 23–24 DEMO1 archive](arty-demo1-2026-12-23-24.json) preserves the 23 structured receipts behind these tables. Match the table prefix to `receipt_sha256`, the hash of the original private JSON bytes. The extracts omit serial ports, device identifiers, local paths and game data. The seven earliest receipts lack hardware hashes, even where the notes identify a likely image. The separate [BTN0 observation](#lcd-replay-with-btn0) came from a passive UART log and has no structured receipt. In the tables, verification times come from host logs. Only timed receipts include elapsed time.
+
+The 16 later receipts distinguish the FPGA packaging checkout (`git_commit`, `git_dirty`) from the playback checkout (`playback_commit`, `playback_dirty`). Four runs used images packaged at `114a1ec` with guests played at `6470bfe`. The extracts omit untracked file lists, target names and routed clock tables.
+
+Each `checkpoint_sha256` entry hashes an available raw frame. We recovered 44 of 45 files. The prototype receipt `1903dbf242a3` records the final hash in `frame_sha256`, but its frame file was missing, so its checkpoint is null. No replacement was generated. Verification checked all 5,026 digests. Timing checked the final frame and measured 5,025 intervals. Only the headless run with a counter trace has a separate `frame_clocks` measurement.
+
+`panel_visibility` is the receipt's observation. Null means the field was absent, and `unknown` means no observation was recorded. `panel_in_notes` preserves the separate early observations from the [LCD test notes](arty-games.md#lcd-playback). See [earlier runs](#earlier-runs) for the two LCD runs that measured the same rounded rate with different visual outcomes.
 
 ## DEMO1 on 2026-12-25
 

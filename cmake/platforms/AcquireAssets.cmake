@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.28)
 
+include("${CMAKE_CURRENT_LIST_DIR}/../Download.cmake")
 include("${ASSET_MANIFEST}")
 file(MAKE_DIRECTORY "${ASSET_CACHE_DIR}")
 file(LOCK "${ASSET_CACHE_DIR}/.lock" GUARD PROCESS TIMEOUT 120 RESULT_VARIABLE lock_status)
@@ -42,32 +43,16 @@ foreach(role IN LISTS platform_asset_roles)
             )
         endif()
         file(COPY_FILE "${source}" "${staged}")
+        doom_cpu_verify_staged("${staged}" SHA256 "${expected}" "platform file")
     else()
-        set(url "${platform_base_url}/${relative_path}")
-        message(STATUS "Downloading ${url}")
-        file(
-            DOWNLOAD "${url}"
+        doom_cpu_download(
+            "${platform_base_url}/${relative_path}"
             "${staged}"
-            TLS_VERIFY ON
-            TIMEOUT 120
-            INACTIVITY_TIMEOUT 30
-            STATUS download_status
+            SHA256
+            "${expected}"
+            "platform file"
         )
-        list(GET download_status 0 download_code)
-        if(NOT download_code STREQUAL "0")
-            list(GET download_status 1 download_error)
-            file(REMOVE "${staged}")
-            message(FATAL_ERROR "Could not download '${url}' (${download_error}).")
-        endif()
     endif()
 
-    asset_has_hash("${staged}" "${expected}" staged_matches)
-    if(NOT staged_matches)
-        file(REMOVE "${staged}")
-        message(
-            FATAL_ERROR
-            "The fetched platform file '${relative_path}' does not match SHA-256 ${expected}."
-        )
-    endif()
     file(RENAME "${staged}" "${cached}")
 endforeach()

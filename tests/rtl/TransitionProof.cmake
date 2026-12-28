@@ -2,8 +2,11 @@ include_guard(GLOBAL)
 include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/flows/Proof.cmake")
 
 function(doom_cpu_add_transition_proof module comment)
-    cmake_parse_arguments(PARSE_ARGV 2 proof "" "" "SCOPED_PROPERTIES")
-    string(REPLACE "_" "-" name "${module}")
+    cmake_parse_arguments(PARSE_ARGV 2 proof "INDUCT" "NAME" "SCOPED_PROPERTIES;PARAMETERS")
+    if(NOT proof_NAME)
+        set(proof_NAME "${module}")
+    endif()
+    string(REPLACE "_" "-" name "${proof_NAME}")
     set(dir "${PROJECT_BINARY_DIR}/targets/${name}-proof")
     get_property(sources GLOBAL PROPERTY DOOM_CPU_RTL_BLOCK.${module}.SOURCES)
     get_property(headers GLOBAL PROPERTY DOOM_CPU_RTL_BLOCK.${module}.HEADERS)
@@ -43,14 +46,24 @@ memory_map
 opt
 check -assert
 select -assert-any t:\$assert
-# Start with arbitrary state, check the next edge, then observe the
-# registered assertions produced by async2sync.
+# Registers start at their initial value or, if unspecified, in any state.
+# Check startup, the next edge and the registered assertions from async2sync.
 sat -verify -prove-asserts -seq 3 -timeout 30
 "
     )
-    set(script
-        "read_verilog -formal -sv ${flags} \"${dir}/${module}.sv\"\ndesign -save rtl\n${check}"
-    )
+    if(proof_INDUCT)
+        # Induction alone can miss a bad initial bit that recovers on the first edge.
+        string(
+            APPEND check
+            "sat -verify -prove-asserts -seq 3 -tempinduct -maxsteps 4 -timeout 30\n"
+        )
+    endif()
+    set(script "read_verilog -formal -sv ${flags} \"${dir}/${module}.sv\"\n")
+    foreach(parameter IN LISTS proof_PARAMETERS)
+        string(REPLACE "=" " " setting "${parameter}")
+        string(APPEND script "chparam -set ${setting} ${module}\n")
+    endforeach()
+    string(APPEND script "design -save rtl\n${check}")
     foreach(variant IN LISTS proof_UNPARSED_ARGUMENTS)
         string(REPLACE "=" " " setting "${variant}")
         string(APPEND script "design -load rtl\nchparam -set ${setting} ${module}\n${check}")
@@ -58,7 +71,7 @@ sat -verify -prove-asserts -seq 3 -timeout 30
     file(CONFIGURE OUTPUT "${dir}/run.ys" CONTENT "@script@" @ONLY)
     doom_cpu_add_yosys_proof(
         "${name}-proof"
-        "${module}.proof"
+        "${proof_NAME}.proof"
         "${dir}/run.ys"
         DEPENDS ${sources} ${headers} "${dir}/${module}.sv" ${properties}
         COMMENT "${comment}"

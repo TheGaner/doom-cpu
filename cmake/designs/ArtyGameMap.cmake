@@ -5,8 +5,8 @@ include("${CMAKE_CURRENT_LIST_DIR}/CachedWindows.cmake")
 
 # Two link views share one hardware map. The bootloader programs the DDR
 # image through GAME. The application executes it as its read-only segment.
-set(ARTY_GAME_CPU rd32imd-arty-ddr-btb64)
-doom_cpu_add_mmio_instance(ddr arty_cache 0x20000000 268435456)
+set(ARTY_GAME_CPU rd32imd-arty-ddr-btb64-skid)
+doom_cpu_add_mmio_instance(ddr line_cache 0x20000000 268435456)
 get_property(ARTY_GAME_DDR_BASE GLOBAL PROPERTY DOOM_CPU_MMIO.ddr.FIRST)
 set(ARTY_GAME_IMAGE_SIZE 8388608)
 doom_cpu_add_soc_slice(game ddr 0 ${ARTY_GAME_IMAGE_SIZE})
@@ -16,7 +16,7 @@ doom_cpu_add_soc_alias(game_code game rom0)
 doom_cpu_add_soc_alias(scratch arty_sram scratch)
 doom_cpu_add_soc_alias(console_uart uart0 uart0)
 doom_cpu_add_soc_alias(stream_uart uart0 uart0)
-doom_cpu_add_mmio_instance(perf arty_perf 0x40000080 32)
+doom_cpu_add_mmio_instance(perf perf_counters 0x40000080 32)
 doom_cpu_add_mmio_instance(lcd pico_lcd 0x400000a0 16)
 doom_cpu_add_mmio_instance(irq_timer irq_timer 0x400000c0 32)
 doom_cpu_add_mmio_instance(inputs input_levels 0x400000f0 4)
@@ -135,6 +135,9 @@ block()
                 PROPERTY DOOM_CPU_MMIO.${timer}.SYMBOLS "IRQ_${source}_LINE=${bit}"
             )
         endforeach()
+        if(NOT ETHERNET_RX IN_LIST sources)
+            string(APPEND header "localparam integer IRQ_ETHERNET_RX_BIT = -1;\n")
+        endif()
         list(LENGTH sources count)
         set_property(
             GLOBAL
@@ -143,10 +146,17 @@ block()
         )
         string(APPEND header "localparam integer IRQ_SOURCE_COUNT = ${count} - 1;\n")
         foreach(map IN LISTS ARGN)
-            set_property(GLOBAL APPEND_STRING PROPERTY DOOM_CPU_MAP.${map}.HEADER "${header}")
+            set_property(GLOBAL PROPERTY DOOM_CPU_MAP.${map}.INTERRUPTS "${header}")
         endforeach()
     endfunction()
-    _arty_interrupts(irq_timer arty_console arty_flash arty_net arty_flash_net)
+    _arty_interrupts(
+        irq_timer
+        arty
+        arty_console
+        arty_flash
+        arty_net
+        arty_flash_net
+    )
     list(APPEND sources ETHERNET_RX)
     _arty_interrupts(stream_timer arty_stream arty_flash_stream)
 endblock()

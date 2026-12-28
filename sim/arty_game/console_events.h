@@ -163,9 +163,9 @@ class ConsoleEvents
                 uint32_t (*snapshot)(const Model &))
     {
         const auto &root = *soc.rootp;
-#define SOC(net) root.arty_game_soc__DOT__##net
+#define SOC(net) root.cached_soc__DOT__##net
 #define CORE(net) SOC(processor__DOT__core__DOT__##net)
-#define TIMER(net) SOC(interrupts__DOT__##net)
+#define TIMER(net) SOC(with_console__DOT__interrupts__DOT__##net)
         edge = {TIMER(count), TIMER(deadline), retired, reads, writes, draws};
 
         // The first sample is still at mid-stop. A new start bit is legal
@@ -238,12 +238,13 @@ class ConsoleEvents
         if (!active && handler)
             resuming = true;
         handler = active;
-        if (active && SOC(__Vcellinp__interrupts__req_valid) && TIMER(legal) &&
-            !TIMER(store))
+        if (active &&
+            SOC(__Vcellinp__with_console__DOT__interrupts__req_valid) &&
+            TIMER(legal) && !TIMER(store))
             record("read", soc.retire_pc, SOC(address));
-        if (CORE(d_ready) && CORE(fetch__DOT__out_valid) &&
-            watched(CORE(fetch__DOT__delivery_pc)))
-            record("issue", CORE(fetch__DOT__delivery_pc));
+        if (CORE(fetch__DOT__out_valid) && CORE(fetch__DOT__out_ready) &&
+            watched(CORE(fetch__DOT__out_pc)))
+            record("issue", CORE(fetch__DOT__out_pc));
         if (soc.retire_valid)
         {
             if (!active && resuming)

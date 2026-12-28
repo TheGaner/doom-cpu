@@ -90,6 +90,7 @@ module risc_doom_core
     risc_doom_fetch #(.RESET_PC(RESET_PC),
                       .PREDICTION(BTB_ENTRIES != 0),
                       .DEPTH(`RISC_DOOM_UARCH_FETCH_DEPTH),
+                      .SKID(`RISC_DOOM_UARCH_FETCH_SKID),
                       .PIPELINED(PIPELINED_FETCH),
                       .REDIRECT_OFFER(REDIRECT_OFFER))
         fetch(.clk(clk),
@@ -729,6 +730,13 @@ module risc_doom_core
     generate
         if (BTB_ENTRIES != 0)
         begin : with_btb
+            // A not-taken repair feeds the next prediction's PC + 4 adder.
+            // Carry the fall-through into WB to avoid two serial adders.
+            // A queued head owns the next valid WB slot even while stalled.
+            reg [31 : 0] fallthrough;
+            always @(posedge clk)
+                fallthrough <= (q_busy ? q_pc[q_head] : m_pc) + 32'd4;
+            assign sequential_pc = fallthrough;
             wire direct = w_class == `RD_CLASS_BRANCH ||
                           (w_class == `RD_CLASS_JUMP && w_op == `RD_OP_JAL);
             risc_doom_btb #(.ENTRIES(BTB_ENTRIES))
@@ -747,6 +755,7 @@ module risc_doom_core
         end
         else
         begin : without_btb
+            assign sequential_pc = w_pc + 32'd4;
             assign lookup_hit = 0;
             assign lookup_taken = 0;
             assign lookup_target = 0;

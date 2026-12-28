@@ -1,5 +1,5 @@
-#include "Varty_game_soc.h"
-#include "Varty_game_soc___024root.h"
+#include "Vcached_soc.h"
+#include "Vcached_soc___024root.h"
 #include "console_events.h"
 #include "ddr_fill.h"
 #ifdef CACHED_FLASH
@@ -43,7 +43,7 @@ constexpr bool sample_panel = simulate_lcd;
 constexpr unsigned width = 320, height = 200;
 using Frame = std::array<uint8_t, width * height>;
 using Image = std::vector<uint32_t>;
-using Soc = Varty_game_soc;
+using Soc = Vcached_soc;
 
 // A read-only view of the four SRAM byte lanes in the Verilated model.
 // The framebuffer starts at word zero. Match the native little-endian
@@ -52,13 +52,13 @@ uint32_t frame_digest(const Soc &soc)
 {
     const auto &ram = *soc.rootp;
     const auto &lo =
-        ram.arty_game_soc__DOT__video__DOT__ram__DOT__byte_lane__BRA__0__KET____DOT__mem;
+        ram.cached_soc__DOT__video__DOT__ram__DOT__byte_lane__BRA__0__KET____DOT__mem;
     const auto &b1 =
-        ram.arty_game_soc__DOT__video__DOT__ram__DOT__byte_lane__BRA__1__KET____DOT__mem;
+        ram.cached_soc__DOT__video__DOT__ram__DOT__byte_lane__BRA__1__KET____DOT__mem;
     const auto &b2 =
-        ram.arty_game_soc__DOT__video__DOT__ram__DOT__byte_lane__BRA__2__KET____DOT__mem;
+        ram.cached_soc__DOT__video__DOT__ram__DOT__byte_lane__BRA__2__KET____DOT__mem;
     const auto &hi =
-        ram.arty_game_soc__DOT__video__DOT__ram__DOT__byte_lane__BRA__3__KET____DOT__mem;
+        ram.cached_soc__DOT__video__DOT__ram__DOT__byte_lane__BRA__3__KET____DOT__mem;
     uint32_t hash = 2166136261u;
     for (unsigned i = 0; i < width * height / 4; ++i)
     {
@@ -298,7 +298,9 @@ class Board
             uint64_t count = 0;
             if (drive)
             {
-                count = soc.rootp->arty_game_soc__DOT__interrupts__DOT__count;
+                count =
+                    soc.rootp
+                        ->cached_soc__DOT__with_console__DOT__interrupts__DOT__count;
                 soc.buttons = pins->advance(cycles + 1);
             }
 #endif
@@ -306,11 +308,7 @@ class Board
             soc.gfx_clk = (rising & graphics) != 0;
             soc.mem_clk = (rising & memory) != 0;
 #ifdef CACHED_ETHERNET
-            // The integration test uses 100 Mb/s MII. Independent edge
-            // phasing and clock stoppage are exercised in the MAC tests.
-            soc.eth_tx_clk = soc.eth_rx_clk = (rising & graphics) != 0;
-            if (soc.eth_rx_clk)
-                mii.drive(soc);
+            mii.drive(soc, rising & graphics);
 #endif
             soc.eval();
 #ifdef CACHED_FLASH
@@ -322,11 +320,14 @@ class Board
             // The registered reply immediately after this edge belongs to
             // the request accepted on it. COUNT was sampled before the edge.
             if (drive &&
-                soc.rootp->arty_game_soc__DOT__controls__DOT__rsp_valid &&
-                !soc.rootp->arty_game_soc__DOT__controls__DOT__fault)
+                soc.rootp
+                    ->cached_soc__DOT__with_inputs__DOT__controls__DOT__rsp_valid &&
+                !soc.rootp
+                     ->cached_soc__DOT__with_inputs__DOT__controls__DOT__fault)
                 pins->record_read(
                     cycles, count,
-                    soc.rootp->arty_game_soc__DOT__controls__DOT__rsp_data);
+                    soc.rootp
+                        ->cached_soc__DOT__with_inputs__DOT__controls__DOT__rsp_data);
 #endif
             if (sample_panel && (rising & cpu))
             {
@@ -591,6 +592,10 @@ class Board
     }
 #endif
 #ifdef CACHED_ETHERNET
+    void mii_divider(unsigned divider)
+    {
+        mii.set_divider(divider);
+    }
     void capture_wire(const char *path)
     {
         mii.capture(path);
@@ -858,7 +863,7 @@ class Board
 #if SIMULATE_LCD
         const auto &colors =
             soc.rootp
-                ->arty_game_soc__DOT__video__DOT__with_lcd__DOT__display__DOT__frame__DOT__palette__DOT__colors;
+                ->cached_soc__DOT__video__DOT__with_lcd__DOT__display__DOT__frame__DOT__palette__DOT__colors;
         for (unsigned i = 0; i < 256; ++i)
         {
             unsigned wanted =
@@ -1263,13 +1268,14 @@ try
         argv += 2;
         argc -= 2;
     }
-    const bool peer = argc >= 3 && std::string_view(argv[1]) == "--mii";
-    if (peer)
+    const std::string_view link = argc >= 3 ? argv[1] : "";
+    const bool peer = link == "--mii" || link == "--mii-10";
+    if (peer || link == "--mii-off")
     {
         ++argv;
         --argc;
         if (std::string_view(argv[1]) != "--console")
-            throw std::runtime_error("Expected --mii --console ...");
+            throw std::runtime_error("Expected --console after MII mode");
     }
 #endif
 #ifdef CACHED_FLASH
@@ -1523,6 +1529,7 @@ try
     board.load_slot(slot);
 #endif
 #ifdef CACHED_ETHERNET
+    board.mii_divider(link == "--mii-off" ? 0 : link == "--mii-10" ? 10 : 1);
     if (wire)
         board.capture_wire(wire);
 #endif

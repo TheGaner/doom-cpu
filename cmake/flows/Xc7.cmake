@@ -94,6 +94,7 @@ function(
     endif()
     ExternalProject_Get_Property(openxc7 SOURCE_DIR)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    set(route "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/xc7/route.py")
     set(verify "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/xc7/verify.py")
     set(package "${PROJECT_SOURCE_DIR}/tools/arty/bitstream.py")
     set(bin "${SOURCE_DIR}/bin")
@@ -105,7 +106,7 @@ function(
     cmake_parse_arguments(
         PARSE_ARGV 5
         ROUTE
-        "ALT_ROUTER_WEIGHTS"
+        "ALT_ROUTER_WEIGHTS;TIMING_RIPUP"
         "VERIFY_IO;SEED;TIMING_WEIGHT;CRITICALITY_EXPONENT"
         "CLOCKS;EXTRA_XDC"
     )
@@ -126,6 +127,9 @@ function(
     endif()
     if(ROUTE_ALT_ROUTER_WEIGHTS)
         list(APPEND placement --router2-alt-weights)
+    endif()
+    if(ROUTE_TIMING_RIPUP)
+        list(APPEND placement --tmg-ripup)
     endif()
     set(clock_args "${mhz}")
     if(ROUTE_CLOCKS)
@@ -160,10 +164,17 @@ function(
     add_custom_command(
         OUTPUT "${out}/design.fasm" "${out}/route.json" "${out}/route.log"
         COMMAND
-            "${bin}/nextpnr-xilinx" ${placement} --device "${part}" --json "${netlist}" --freq
-            "${mhz}" -o "xdc=${xdc}" -o fasm=design.fasm --report route.json --log route.log --quiet
+            "${Python3_EXECUTABLE}" -B "${route}" "${bin}/nextpnr-xilinx" ${placement} --device
+            "${part}" --json "${netlist}" --freq "${mhz}" -o "xdc=${xdc}" -o fasm=design.fasm
+            --report route.json --log route.log --quiet
         WORKING_DIRECTORY "${out}"
-        DEPENDS openxc7 ${synthesis} "${netlist}" "${xdc}" "${SOURCE_DIR}/BUILD-INFO.json"
+        DEPENDS
+            openxc7
+            ${synthesis}
+            "${route}"
+            "${netlist}"
+            "${xdc}"
+            "${SOURCE_DIR}/BUILD-INFO.json"
         VERBATIM
     )
     add_custom_command(

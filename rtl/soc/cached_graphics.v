@@ -1,8 +1,9 @@
 // Synchronous memory and TP1 share a graphics clock. One ordered FIFO
 // carries both register operations and uncached graphics accesses. No CPU
 // grant, write snoop or SRAM response crosses the clock boundary directly.
-module arty_graphics
-    #(parameter integer ENABLE_TP1 = 1, ENABLE_LCD = 0, CLOCK_HZ = 65000000,
+module cached_graphics
+    #(parameter integer ENABLE_TP1 = 1, ENABLE_LCD = 0, ENABLE_STREAM = 0,
+                        ENABLE_TFT = 0, CLOCK_HZ = 0,
       parameter [31 : 0] GRAPHICS_BASE = 32'h10040000,
                          GRAPHICS_MASK = 32'hfffc0000)
     (input wire clk, reset, gfx_clk, gfx_reset, btn0,
@@ -10,20 +11,15 @@ module arty_graphics
      input wire [31 : 0] req_addr, req_data,
      input wire [3 : 0] req_mask,
      output wire req_ready, rsp_valid, rsp_available,
-`ifdef CACHED_TFT
      output wire [7 : 0] tft_data,
      output wire tft_wr_n,
-`else
      output wire lcd_clk, lcd_din,
-`endif
      output wire lcd_cs_n, lcd_dc, lcd_reset_n, lcd_bl,
-`ifdef CACHED_STREAM
      output wire dma_put, dma_commit,
      output wire [8 : 0] dma_address,
      output wire [31 : 0] dma_data,
      output wire [10 : 0] dma_length,
      input wire dma_space,
-`endif
      output reg rsp_fault,
      output reg [31 : 0] rsp_data
 `ifdef VERILATOR
@@ -31,6 +27,10 @@ module arty_graphics
      output wire sim_draw
 `endif
     );
+    if (CLOCK_HZ <= 0)
+    begin : invalid_clock
+        clock_hz_must_be_positive invalid();
+    end
 
     // TP1 reports unsupported directions, offsets and masks as access
     // faults. Use its decoder before enqueue so posting cannot hide a
@@ -45,32 +45,27 @@ module arty_graphics
     // palette writes can pass its snapshot, even if the CPU posts it.
     wire idle, palette_ready;
     wire [1 : 0] reg_id = req_addr[3 : 2];
-`ifdef CACHED_STREAM
-    // CONFIG writes a template word. Reject mutation during scanout.
-    wire bad_write = reg_id == 0   ? (|req_data[31 : 22] || !idle)
-                     : reg_id == 1 ? |req_data[31 : 24]
-                     : reg_id == 2 ? |req_data[31 : 1]
-                                   : 1'b1;
-`else
-    wire bad_write = reg_id == 0   ? (|req_data[31 : 4] || &req_data[3 : 2])
-                     : reg_id == 1 ? |req_data[31 : 24]
-                                   : 1'b1;
-`endif
-    wire lcd_fault = ENABLE_LCD == 0 || !(&req_mask) ||
-                     (req_write ? bad_write : reg_id == 1);
+    // Decode each register independently. A local write never needs to
+    // wait for PRESENT or traverse the TP1 fault path.
+    wire lcd_word = ENABLE_LCD != 0 && &req_mask;
+    wire config_ok =
+             reg_id == 0 &&
+             (ENABLE_STREAM != 0 ? idle && !(|req_data[31 : 22])
+                                 : !(|req_data[31 : 4]) && !(&req_data[3 : 2]));
+    wire palette_ok = reg_id == 1 && !(|req_data[31 : 24]);
+    wire post_ok = reg_id == 2 && ENABLE_STREAM != 0 && !(|req_data[31 : 1]);
+    wire lcd_fault =
+             !lcd_word ||
+             (req_write ? !(config_ok || palette_ok || post_ok) : reg_id == 1);
     wire reject = req_lcd ? lcd_fault
                           : req_control && (ENABLE_TP1 == 0 || control_fault);
-    wire present = req_lcd && reg_id == 2 && !reject;
+    wire present = req_lcd && lcd_word && (req_write ? post_ok : reg_id == 2);
     wire local_access = req_lcd && !present;
 
     wire [31 : 0] frames;
     wire replay;
-`ifdef CACHED_STREAM
-    // Let a shared guest distinguish older, mirror-only FPGA images.
-    wire panel_capable = 1;
-`else
-    wire panel_capable = 0;
-`endif
+    // Firmware checks this capability before posting panel-only frames.
+    wire panel_capable = ENABLE_STREAM != 0;
     wire [31 : 0] local_data = reg_id == 0
                                    ? {29'b0, panel_capable, replay, idle}
                                    : frames;
@@ -85,8 +80,8 @@ module arty_graphics
     reg [32 : 0] reply;
     (* async_reg = "true" *) reg [1 : 0] reply_sync;
     wire space;
-    wire available = !pending && space && (!present || idle);
-    assign req_ready = !reset && available;
+    wire available = !reset && !pending && space;
+    assign req_ready = available && (!present || idle);
     // The data slot can look ahead to the registered reply. Only
     // rsp_valid delivers it, and reset cancels the delivery.
     assign rsp_available = returning;
@@ -156,11 +151,22 @@ module arty_graphics
     wire take = offer && (snapshot || (control ? io_ready : cpu_ready));
     wire copying, captured;
     wire [13 : 0] source;
-    wire lcd_write = accepted && local_access && req_write && !reject;
+    wire lcd_write = req_valid && available && req_lcd && lcd_word && req_write;
+    wire configure = lcd_write && config_ok;
+    wire palette_write = lcd_write && palette_ok;
+    wire start_capture = req_valid && available && present && idle;
     generate
-        if (ENABLE_LCD != 0)
-        begin : with_lcd
-`ifdef CACHED_STREAM
+        if (ENABLE_STREAM == 0)
+        begin : no_dma
+            wire unused_space = dma_space;
+            assign {dma_put, dma_commit, dma_address, dma_data, dma_length} = 0;
+        end
+        if (ENABLE_TFT == 0)
+        begin : no_parallel
+            assign {tft_data, tft_wr_n} = 9'b1;
+        end
+        if (ENABLE_LCD != 0 && ENABLE_STREAM != 0)
+        begin : with_stream
             wire unused_button = btn0;
             // One frozen image feeds both readers. Ethernet needs either
             // port only on REQUEST, always followed by a free SAMPLE cycle.
@@ -170,14 +176,13 @@ module arty_graphics
             wire [31 : 0] word;
             wire [15 : 0] pixel;
             wire launch = answer && presenting;
-            wire configure = lcd_write && reg_id == 0;
             reg network_only, panel_only;
             // The request bus can change immediately after a posted PRESENT.
             // Hold its destination through the cross-clock snapshot reply.
             always @(posedge clk)
                 if (reset)
                     panel_only <= 0;
-                else if (accepted && present)
+                else if (start_capture)
                     panel_only <= req_write && req_data[0];
             always @(posedge clk)
                 if (reset)
@@ -193,8 +198,8 @@ module arty_graphics
                                 .reset(reset),
                                 .gfx_clk(gfx_clk),
                                 .gfx_reset(gfx_reset),
-                                .palette_write(lcd_write && reg_id == 1),
-                                .present(accepted && present),
+                                .palette_write(palette_write),
+                                .present(start_capture),
                                 .data(req_data[23 : 0]),
                                 .palette_ready(palette_ready),
                                 .capture(offer && snapshot),
@@ -209,60 +214,76 @@ module arty_graphics
                                 .word(word),
                                 .index(net_color ? net_index : panel_index),
                                 .pixel(pixel));
-            indexed_scanout video(.clk(clk),
-                                  .reset(reset),
-                                  .launch(launch && !panel_only),
-                                  .configure(configure),
-                                  .data(req_data[23 : 0]),
-                                  .idle(net_idle),
-                                  .frames(frames),
-                                  .read(net_read),
-                                  .palette_read(net_color),
-                                  .word_address(net_address),
-                                  .word(word),
-                                  .index(net_index),
-                                  .pixel(pixel),
-                                  .space(dma_space),
-                                  .put(dma_put),
-                                  .commit(dma_commit),
-                                  .address(dma_address),
-                                  .payload(dma_data),
-                                  .length(dma_length));
-`ifdef CACHED_TFT
-            tft_scanout #(.CLOCK_HZ(CLOCK_HZ))
-`else
-            lcd_scanout #(.CLOCK_HZ(CLOCK_HZ))
-`endif
-                mirror(.clk(clk),
-                       .reset(reset),
-                       .launch(prime ||
-                               (launch && (panel_only || !network_only))),
-                       .grant(!(net_read || net_color)),
-                       .busy(panel_busy),
-                       .read(panel_read),
-                       .word_address(panel_address),
-                       .word(word),
-                       .index(panel_index),
-                       .pixel(pixel),
-`ifdef CACHED_TFT
-                       .data(tft_data),
-                       .wr_n(tft_wr_n),
-                       .cs_n(lcd_cs_n),
-                       .dc(lcd_dc),
-                       .reset_n(lcd_reset_n),
-                       .initialized(lcd_bl));
-`else
-                       .blank(!lcd_bl),
-                       .mode(2'd0),
-                       .speed(2'd2),
-                       .lcd_clk(lcd_clk),
-                       .lcd_din(lcd_din),
-                       .lcd_cs_n(lcd_cs_n),
-                       .lcd_dc(lcd_dc),
-                       .lcd_reset_n(lcd_reset_n),
-                       .lcd_bl(lcd_bl));
-`endif
-`else
+            indexed_scanout #(.CLOCK_HZ(CLOCK_HZ))
+                video(.clk(clk),
+                      .reset(reset),
+                      .launch(launch && !panel_only),
+                      .configure(configure),
+                      .data(req_data[23 : 0]),
+                      .idle(net_idle),
+                      .frames(frames),
+                      .read(net_read),
+                      .palette_read(net_color),
+                      .word_address(net_address),
+                      .word(word),
+                      .index(net_index),
+                      .pixel(pixel),
+                      .space(dma_space),
+                      .put(dma_put),
+                      .commit(dma_commit),
+                      .address(dma_address),
+                      .payload(dma_data),
+                      .length(dma_length));
+            wire panel_launch =
+                     prime || (launch && (panel_only || !network_only));
+            wire panel_grant = !(net_read || net_color);
+            if (ENABLE_TFT != 0)
+            begin : parallel_panel
+                assign {lcd_clk, lcd_din} = 0;
+                tft_scanout #(.CLOCK_HZ(CLOCK_HZ))
+                    mirror(.clk(clk),
+                           .reset(reset),
+                           .launch(panel_launch),
+                           .grant(panel_grant),
+                           .busy(panel_busy),
+                           .read(panel_read),
+                           .word_address(panel_address),
+                           .word(word),
+                           .index(panel_index),
+                           .pixel(pixel),
+                           .data(tft_data),
+                           .wr_n(tft_wr_n),
+                           .cs_n(lcd_cs_n),
+                           .dc(lcd_dc),
+                           .reset_n(lcd_reset_n),
+                           .initialized(lcd_bl));
+            end
+            else
+            begin : serial_panel
+                lcd_scanout #(.CLOCK_HZ(CLOCK_HZ))
+                    mirror(.clk(clk),
+                           .reset(reset),
+                           .launch(panel_launch),
+                           .grant(panel_grant),
+                           .busy(panel_busy),
+                           .read(panel_read),
+                           .word_address(panel_address),
+                           .word(word),
+                           .index(panel_index),
+                           .pixel(pixel),
+                           .blank(!lcd_bl),
+                           .mode(2'd0),
+                           .speed(2'd2),
+                           .lcd_clk(lcd_clk),
+                           .lcd_din(lcd_din),
+                           .lcd_cs_n(lcd_cs_n),
+                           .lcd_dc(lcd_dc),
+                           .lcd_reset_n(lcd_reset_n),
+                           .lcd_bl(lcd_bl));
+            end
+        end
+        if (ENABLE_LCD != 0 && ENABLE_STREAM == 0)
+        begin : with_lcd
             // BTN0 is asynchronous. Require 10 ms at the new level on
             // both edges, so a held button can only request one replay.
             localparam integer TICKS = CLOCK_HZ / 100;
@@ -271,7 +292,6 @@ module arty_graphics
             (* async_reg = "true" *) reg [1 : 0] button_sync;
             reg [BITS - 1 : 0] duration;
             reg pressed, requested;
-            wire configure = lcd_write && reg_id == 0;
             assign replay = requested;
             always @(posedge clk)
             begin
@@ -303,14 +323,14 @@ module arty_graphics
                 end
             end
 
-            arty_lcd #(.CLOCK_HZ(CLOCK_HZ))
+            lcd_controller #(.CLOCK_HZ(CLOCK_HZ))
                 display(.clk(clk),
                         .reset(reset),
                         .gfx_clk(gfx_clk),
                         .gfx_reset(gfx_reset),
                         .configure(configure),
-                        .palette_write(lcd_write && reg_id == 1),
-                        .present(accepted && present),
+                        .palette_write(palette_write),
+                        .present(start_capture),
                         .launch(answer && presenting),
                         .data(req_data[23 : 0]),
                         .idle(idle),
@@ -328,11 +348,11 @@ module arty_graphics
                         .lcd_dc(lcd_dc),
                         .lcd_reset_n(lcd_reset_n),
                         .lcd_bl(lcd_bl));
-`endif
         end
-        else
+        if (ENABLE_LCD == 0)
         begin : no_lcd
-            wire unused_lcd = |{presenting, lcd_write, btn0};
+            wire unused_lcd = |{presenting, configure, palette_write,
+                                start_capture, btn0};
             assign replay = 0;
             assign idle = 1;
             assign palette_ready = 1;
@@ -340,11 +360,7 @@ module arty_graphics
             assign copying = 0;
             assign captured = 0;
             assign source = 0;
-`ifdef CACHED_TFT
-            assign {tft_data, tft_wr_n} = 9'b1;
-`else
             assign {lcd_clk, lcd_din} = 0;
-`endif
             assign {lcd_cs_n, lcd_dc, lcd_reset_n, lcd_bl} = 4'b1000;
         end
     endgenerate

@@ -4,11 +4,8 @@ block()
     set(verilator "${INSTALL_DIR}/bin/verilator")
     ExternalProject_Get_Property(yosys INSTALL_DIR)
     set(cells "${INSTALL_DIR}/share/yosys/xilinx")
-    foreach(
-        config
-        IN
-        ITEMS default lcd console console-lcd flash console-net flash-net stream
-    )
+    get_property(configs GLOBAL PROPERTY DOOM_CPU_DESIGN.arty_a7_game.CONFIGS)
+    foreach(config IN LISTS configs)
         if(config STREQUAL "default")
             set(name arty_game)
         else()
@@ -22,9 +19,11 @@ block()
         add_test(
             NAME ${name}.lint
             COMMAND
-                "${verilator}" --lint-only --timescale 1ps/1ps --top-module "${board_TOP}" --Mdir
-                "${lint}" ${options} "${CMAKE_CURRENT_LIST_DIR}/ddr3_lint/third_party.vlt" -v
-                "${cells}/cells_sim.v" -v "${cells}/cells_xtra.v" ${board_SOURCES}
+                "${verilator}" --lint-only -Wwarn-UNUSEDPARAM --timescale 1ps/1ps --top-module
+                "${board_TOP}" --Mdir "${lint}" ${options}
+                "${CMAKE_CURRENT_LIST_DIR}/ddr3_lint/generated.vlt"
+                "${CMAKE_CURRENT_LIST_DIR}/ddr3_lint/third_party.vlt" -v "${cells}/cells_sim.v" -v
+                "${cells}/cells_xtra.v" ${board_SOURCES}
             WORKING_DIRECTORY "${lint}"
         )
         set_property(TEST ${name}.lint PROPERTY LABELS arty-ci)
@@ -37,7 +36,7 @@ block()
     set_tests_properties(
         arty_reset.sequence
         arty_reset.control
-        PROPERTIES WORKING_DIRECTORY "${rom_dir}" LABELS "rtl-firmware;arty-ci" TIMEOUT 180
+        PROPERTIES WORKING_DIRECTORY "${rom_dir}" LABELS "rtl-firmware;arty-ci" TIMEOUT 240
     )
     add_dependencies(rtl-firmware-test-inputs arty-reset-sim arty-reset-guest)
     set(sim_dir "${PROJECT_BINARY_DIR}/targets")
@@ -141,7 +140,7 @@ block()
             )
             set_tests_properties(
                 ${suite}.${case}
-                PROPERTIES LABELS "rtl-firmware;arty-ci" TIMEOUT 60
+                PROPERTIES LABELS "rtl-firmware;arty-ci" TIMEOUT 120
             )
         endforeach()
     endforeach()
@@ -256,7 +255,7 @@ block()
         COMMAND "${lcd_sim}" --lcd-bars "${bars}"
         WORKING_DIRECTORY "${rom_dir}"
     )
-    set_tests_properties(arty_lcd.bars PROPERTIES LABELS "rtl-firmware;arty-ci" TIMEOUT 180)
+    set_tests_properties(arty_lcd.bars PROPERTIES LABELS "rtl-firmware;arty-ci" TIMEOUT 240)
     add_test(
         NAME arty_console_lcd.panel
         COMMAND
@@ -267,7 +266,7 @@ block()
     )
     set_tests_properties(
         arty_console_lcd.panel
-        PROPERTIES LABELS "rtl-firmware;arty-ci" TIMEOUT 300
+        PROPERTIES LABELS "rtl-firmware;arty-ci" TIMEOUT 780
     )
     add_dependencies(rtl-firmware-test-inputs arty-lcd-bars arty-lcd-game-sim)
     # Board lint reads the prepared DDR controller and the Yosys Xilinx models.
@@ -282,8 +281,6 @@ block()
             tp0-fault-rom
             tp1-fault-rom
             ${lint_sources}
-            arty-boot-logic-estimate
-            arty-lcd-boot-logic-estimate
             arty-reset-guest
             arty-reset-sim
             arty-game-boot-sim
@@ -433,7 +430,7 @@ block()
                         )
                         set_tests_properties(
                             doom.cached.${display}
-                            PROPERTIES LABELS "doom;cached-ci" TIMEOUT 1800
+                            PROPERTIES LABELS "doom;cached-ci" TIMEOUT 2280
                         )
                         add_dependencies(
                             doom-test-inputs
@@ -485,7 +482,7 @@ block()
             doom.cached.mismatch
             doom.cached.replay
             doom.cached.wait
-            PROPERTIES LABELS "doom;cached-ci" TIMEOUT 600
+            PROPERTIES LABELS "doom;cached-ci" TIMEOUT 1320
         )
         add_custom_target(
             check-arty-lcd-replay

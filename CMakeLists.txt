@@ -48,8 +48,10 @@ include(tests/rtl/arty_cache/Proof.cmake)
 include(tests/rtl/arty_decode/Proof.cmake)
 include(tests/rtl/arty_graphics/formal/Proof.cmake)
 include(tests/rtl/arty_perf/Proof.cmake)
+include(tests/rtl/arty_reset/Proof.cmake)
 include(tests/rtl/irq_timer/Proof.cmake)
 include(tests/rtl/input_levels/Proof.cmake)
+include(tests/rtl/indexed_scanout/Proof.cmake)
 include(tests/rtl/flash_reader/Proof.cmake)
 include(tests/rtl/risc_doom/core/Proof.cmake)
 include(tests/rtl/risc_doom/fetch/Proof.cmake)
@@ -65,21 +67,15 @@ doom_cpu_add_simulation(risc-doom-lsu-sim DESIGN risc_doom_lsu CONFIG default)
 foreach(config IN ITEMS registered-load registered-offer registered-load-offer)
     doom_cpu_add_simulation(risc-doom-lsu-${config}-sim DESIGN risc_doom_lsu CONFIG ${config})
 endforeach()
-doom_cpu_add_simulation(risc-doom-fetch-sim DESIGN risc_doom_fetch CONFIG default)
-doom_cpu_add_simulation(
-    risc-doom-fetch-redirect-next-cycle-sim
-    DESIGN risc_doom_fetch
-    CONFIG redirect-next-cycle
-)
-foreach(depth IN LISTS RISC_DOOM_EXTENDED_FETCH_DEPTHS)
-    doom_cpu_add_simulation(
-        risc-doom-fetch-depth-${depth}-sim
-        DESIGN risc_doom_fetch
-        CONFIG depth-${depth}
-    )
-endforeach()
-foreach(config IN ITEMS serial serial-next-cycle btb-depth-2 btb-depth-5)
-    doom_cpu_add_simulation(risc-doom-fetch-${config}-sim DESIGN risc_doom_fetch CONFIG ${config})
+# Every fetch configuration gets the same protocol regression and proof.
+get_property(fetch_configs GLOBAL PROPERTY DOOM_CPU_DESIGN.risc_doom_fetch.CONFIGS)
+foreach(config IN LISTS fetch_configs)
+    set(name risc-doom-fetch)
+    if(NOT config STREQUAL "default")
+        string(APPEND name "-${config}")
+    endif()
+    doom_cpu_add_simulation(${name}-sim DESIGN risc_doom_fetch CONFIG ${config})
+    doom_cpu_add_fetch_proof(${name}-proof ${config})
 endforeach()
 doom_cpu_add_simulation(risc-doom-regfile-sim DESIGN risc_doom_regfile CONFIG default)
 doom_cpu_add_simulation(risc-doom-decode-sim DESIGN risc_doom_decode CONFIG default)
@@ -173,7 +169,7 @@ doom_cpu_add_fpga_rom(arty-game-rom arty-game-boot rd32imd-arty-boot)
 doom_cpu_add_fpga_rom(arty-flash-rom arty-flash-boot rd32imd-flash-boot)
 doom_cpu_add_simulation(
     arty-flash-sim
-    DESIGN arty_game_soc
+    DESIGN cached_soc
     CONFIG console-flash-lcd
     APP sim/arty_game
     ROM arty-flash-rom
@@ -181,7 +177,7 @@ doom_cpu_add_simulation(
 doom_cpu_add_fpga_rom(arty-flash-net-rom arty-flash-net-boot rd32imd-flash-net-boot)
 doom_cpu_add_simulation(
     arty-flash-net-sim
-    DESIGN arty_game_soc
+    DESIGN cached_soc
     CONFIG console-flash-net
     APP sim/arty_game
     ROM arty-flash-net-rom
@@ -189,25 +185,25 @@ doom_cpu_add_simulation(
 foreach(variant IN ITEMS stream stream-tft)
     doom_cpu_add_simulation(
         arty-flash-${variant}-sim
-        DESIGN arty_game_soc
+        DESIGN cached_soc
         CONFIG console-flash-${variant}
         APP sim/arty_game
         ROM arty-flash-rom
     )
 endforeach()
-doom_cpu_add_simulation(arty-cache-sim DESIGN arty_cache CONFIG default)
-doom_cpu_add_simulation(arty-graphics-sim DESIGN arty_graphics CONFIG default)
-doom_cpu_add_simulation(arty-graphics-lcd-sim DESIGN arty_graphics CONFIG lcd)
+doom_cpu_add_simulation(arty-cache-sim DESIGN line_cache CONFIG default)
+doom_cpu_add_simulation(arty-graphics-sim DESIGN cached_graphics CONFIG default)
+doom_cpu_add_simulation(arty-graphics-lcd-sim DESIGN cached_graphics CONFIG lcd)
 doom_cpu_add_simulation(
     arty-lcd-game-sim
-    DESIGN arty_game_soc
+    DESIGN cached_soc
     CONFIG lcd
     APP sim/arty_game
     ROM arty-game-rom
 )
 doom_cpu_add_simulation(
     arty-game-boot-sim
-    DESIGN arty_game_soc
+    DESIGN cached_soc
     CONFIG boot
     APP sim/arty_game
     ROM arty-game-rom
@@ -223,7 +219,7 @@ foreach(
 )
     doom_cpu_add_simulation(
         arty-${config}-sim
-        DESIGN arty_game_soc
+        DESIGN cached_soc
         CONFIG ${config}
         APP sim/arty_game
         ROM arty-game-rom
@@ -231,14 +227,14 @@ foreach(
 endforeach()
 doom_cpu_add_simulation(
     arty-game-sim
-    DESIGN arty_game_soc
+    DESIGN cached_soc
     CONFIG game
     APP sim/arty_game
     ROM arty-game-rom
 )
 doom_cpu_add_simulation(
     arty-game-small-sim
-    DESIGN arty_game_soc
+    DESIGN cached_soc
     CONFIG small
     APP sim/arty_game
     ROM arty-game-rom
@@ -250,7 +246,7 @@ function(arty_cached_synthesis name config rom)
         CONFIG ${config}
         ROM ${rom}
         ABC9
-        PARTITIONS arty_graphics xc7_ddr3
+        PARTITIONS cached_graphics xc7_ddr3
     )
     add_dependencies(arty-${name}-synth uberddr3)
 endfunction()
@@ -277,13 +273,8 @@ doom_cpu_add_xc7_synthesis(arty-a7-ddr3-synth DESIGN arty_a7_ddr3 CONFIG default
 add_dependencies(arty-a7-ddr3-synth uberddr3)
 block()
     set(board xc7a100tcsg324-1 cmake/platforms/arty-a7/arty-a7-100t.xdc)
-    set(placement
-        TIMING_WEIGHT
-        40
-        CRITICALITY_EXPONENT
-        4
-        ALT_ROUTER_WEIGHTS
-    )
+    set(router_options CRITICALITY_EXPONENT 4 ALT_ROUTER_WEIGHTS)
+    set(placement TIMING_WEIGHT 40 ${router_options})
     set(ddr_mhz 83.333333)
     set(ddr_xdc cmake/platforms/arty-a7/arty-a7-100t-ddr3.xdc)
     set(ddr_verify cmake/platforms/arty-a7/verify_ddr3.py)
@@ -315,13 +306,17 @@ block()
         ${placement}
     )
     function(arty_cached_bitstream name seed)
+        cmake_parse_arguments(PARSE_ARGV 2 profile "RIPUP" "" "")
+        if(profile_RIPUP)
+            set(placement TIMING_WEIGHT 30 ${router_options} TIMING_RIPUP)
+        endif()
         doom_cpu_add_xc7_bitstream(
             arty-a7-100t-${name}
             arty-${name}-synth
             ${board}
             ${ddr_mhz}
             CLOCKS ${game_clocks}
-            EXTRA_XDC ${ddr_xdc} ${ARGN}
+            EXTRA_XDC ${ddr_xdc} ${profile_UNPARSED_ARGUMENTS}
             VERIFY_IO ${ddr_verify}
             SEED ${seed}
             ${placement}
@@ -330,7 +325,7 @@ block()
     set(lcd_xdc cmake/platforms/arty-a7/arty-a7-100t-lcd.xdc)
     set(console_xdc cmake/platforms/arty-a7/arty-a7-100t-console.xdc)
     arty_cached_bitstream(game 4)
-    arty_cached_bitstream(lcd 4 ${lcd_xdc} cmake/platforms/arty-a7/arty-a7-100t-replay.xdc)
+    arty_cached_bitstream(lcd 3 RIPUP ${lcd_xdc} cmake/platforms/arty-a7/arty-a7-100t-replay.xdc)
     arty_cached_bitstream(console 4 ${console_xdc})
     set(net_xdc cmake/platforms/arty-a7/arty-a7-100t-net.xdc)
     set(flash_xdc cmake/platforms/arty-a7/arty-a7-100t-flash.xdc)
@@ -338,10 +333,11 @@ block()
         list(APPEND game_clocks mii_rx=25 mii_tx=25)
         arty_cached_bitstream(console-net 2 ${console_xdc} ${net_xdc})
         arty_cached_bitstream(flash-net 2 ${console_xdc} ${net_xdc} ${flash_xdc})
-        arty_cached_bitstream(stream 7 ${console_xdc} ${net_xdc} ${flash_xdc} ${lcd_xdc})
+        arty_cached_bitstream(stream 6 RIPUP ${console_xdc} ${net_xdc} ${flash_xdc} ${lcd_xdc})
         arty_cached_bitstream(
             stream-tft
-            12
+            6
+            RIPUP
             ${console_xdc}
             ${net_xdc}
             ${flash_xdc}
@@ -349,7 +345,7 @@ block()
         )
     endblock()
     arty_cached_bitstream(console-lcd 3 ${console_xdc} ${lcd_xdc})
-    arty_cached_bitstream(flash 2 ${console_xdc} ${lcd_xdc} ${flash_xdc})
+    arty_cached_bitstream(flash 6 RIPUP ${console_xdc} ${lcd_xdc} ${flash_xdc})
     doom_cpu_add_xc7_bitstream(
         arty-a7-100t-ddr3
         arty-a7-ddr3-synth
@@ -357,7 +353,7 @@ block()
         ${ddr_mhz}
         EXTRA_XDC ${ddr_xdc}
         VERIFY_IO ${ddr_verify}
-        SEED 4
+        SEED 3
     )
 endblock()
 
@@ -491,22 +487,22 @@ doom_cpu_add_synthesis(
 )
 include(cmake/flows/Ecp5.cmake)
 doom_cpu_add_platform(logic-estimate cmake/platforms/logic-estimate/synth.ys ESTIMATE_ONLY)
-foreach(config IN ITEMS boot lcd-boot)
+function(cached_memory_checks config rom)
+    set_property(GLOBAL APPEND PROPERTY DOOM_CPU_CACHED_ESTIMATES "${config}")
     doom_cpu_add_synthesis_estimate(
         arty-${config}-logic-estimate
-        DESIGN arty_game_soc
+        DESIGN cached_soc
         CONFIG ${config}
         PLATFORM logic-estimate
-        ROM arty-game-rom
+        ROM ${rom}
         HIERARCHY
     )
-    doom_cpu_add_ecp5_map(
-        arty-${config}-ecp5-map
-        DESIGN arty_game_soc
-        CONFIG ${config}
-        ROM arty-game-rom
-    )
-endforeach()
+    doom_cpu_add_ecp5_map(arty-${config}-ecp5-map DESIGN cached_soc CONFIG ${config} ROM ${rom})
+endfunction()
+cached_memory_checks(boot arty-game-rom)
+cached_memory_checks(lcd-boot arty-game-rom)
+cached_memory_checks(console-flash-stream arty-flash-rom)
+cached_memory_checks(console-flash-stream-tft arty-flash-rom)
 
 doom_cpu_add_platform(xc7-estimate cmake/platforms/xc7-estimate/synth.ys ESTIMATE_ONLY)
 doom_cpu_add_synthesis_estimate(

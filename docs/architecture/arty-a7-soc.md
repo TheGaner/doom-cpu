@@ -1,6 +1,6 @@
 # Arty A7-100T SoC
 
-The Arty runs the shareware **DEMO1 recording on E1M5**. One CPU executes the game and schedules drawing. TP1 renders into shared, on-chip graphics SRAM. The display takes a private copy, so the CPU and TP1 can draw the next frame during transmission. The host uploads the game and observes the run. It never renders a frame for the board.
+The Arty runs interactive E1M1 under NuttX or replays the shareware **DEMO1 recording on E1M5** for benchmarking. One CPU executes the game and schedules drawing. TP1 renders into shared, on-chip graphics SRAM. The display takes a private copy, so the CPU and TP1 can draw the next frame during transmission. Flash boot needs no host. The optional viewer displays frames rendered on the board.
 
 ![CPU, DDR controller and TP1 clock domains with two independent command queues and a dual-clock display snapshot](arty-a7-soc.svg)
 
@@ -8,17 +8,19 @@ The Arty runs the shareware **DEMO1 recording on E1M5**. One CPU executes the ga
 
 ## Which system is running?
 
-The [host runner](../../tools/arty/bringup.py) pairs a bitstream with a DDR executable. A bitstream includes the boot ROM. Game executables include the IWAD. The historical `e1m1` name survives in the board wrapper and simulator because they also run the single-frame test.
+Each bitstream contains its boot ROM. For [standalone boot](../../firmware/nuttx/README.md#standalone-boot-and-recovery), pair it with the matching flash slot. For UART tests, the [host runner](../../tools/arty/bringup.py) loads the guest into DDR. Both streaming images require SW3 on for UART boot. Game guests include the IWAD.
 
-| Host mode | FPGA target | Executable target | Observable result |
+| Boot or host mode | FPGA target | Guest or slot target | Observable result |
 |---|---|---|---|
-| `nuttx` | `arty-a7-100t-console` | `nuttx-nsh` | NuttShell, CPU identity and timer wakeup |
-| `nuttx-telnet` | `arty-a7-100t-console-net` | `nuttx-telnet` | [Direct Ethernet shell](../../firmware/nuttx/README.md#direct-ethernet-shell) and UART |
+| Power-on | `arty-a7-100t-stream-tft` or `arty-a7-100t-stream` | `arty-stream-slot` | Boot to the shield or Pico, then attach a viewer at any time |
+| Power-on | `arty-a7-100t-flash` | `arty-flash-slot` | Standalone Pico game without the Ethernet hardware |
 | Power-on | `arty-a7-100t-flash-net` | `arty-flash-net-slot` | [Standalone Ethernet shell](../../firmware/nuttx/README.md#standalone-boot-and-recovery) with SW3 rescue |
+| `nuttx-stream-tft` | `arty-a7-100t-stream-tft` | `nuttx-doom-stream` | [Local play and Ethernet on the parallel shield](../../firmware/nuttx/README.md#parallel-tft-shield) |
+| `nuttx-stream` | `arty-a7-100t-stream` | `nuttx-doom-stream` | [Local play and Ethernet on the Pico LCD](../../firmware/nuttx/README.md#ethernet-game) |
+| `nuttx-lcd` | `arty-a7-100t-console-lcd` | `nuttx-doom-lcd` | Isolate Pico output from Ethernet and flash boot |
+| `nuttx` | `arty-a7-100t-console` | `nuttx-nsh` | Isolate NuttShell, UART and timer wakeup from network and display |
+| `nuttx-telnet` | `arty-a7-100t-console-net` | `nuttx-telnet` | [Direct Ethernet shell](../../firmware/nuttx/README.md#direct-ethernet-shell) and UART |
 | `nuttx-recovery` | `arty-a7-100t-flash` | `nuttx-nsh` | [UART rescue](../../firmware/nuttx/README.md#standalone-boot-and-recovery) with SW3 on |
-| `nuttx-stream-tft` | `arty-a7-100t-stream-tft` | `nuttx-doom-stream` | [Ethernet game with parallel shield](../../firmware/nuttx/README.md#parallel-tft-shield) |
-| `nuttx-stream` | `arty-a7-100t-stream` | `nuttx-doom-stream` | [Ethernet game with LCD mirror](../../firmware/nuttx/README.md#ethernet-game), SW3 on for UART |
-| `nuttx-lcd` | `arty-a7-100t-console-lcd` | `nuttx-doom-lcd` | Shell checks, then E1M1 startup |
 | `demo1-lcd` | `arty-a7-100t-lcd` | `arty-demo1-game-lcd` | TP1 and physical display |
 | `lcd-bars` | `arty-a7-100t-lcd` | `arty-lcd-bars` | Color and orientation check |
 | `demo1` | `arty-a7-100t-game` | `arty-demo1-game-tp1` | TP1 with UART readback |
@@ -26,6 +28,19 @@ The [host runner](../../tools/arty/bringup.py) pairs a bitstream with a DDR exec
 | `e1m1-smoke` | `arty-a7-100t-game` | `arty-game-smoke` | DDR execution and a synthetic frame |
 | `e1m1` | `arty-a7-100t-game` | `arty-e1m1-game-tp1` | First frame of E1M1 |
 | `e1m1-cpu` | `arty-a7-100t-game` | `arty-e1m1-game` | Software rendering of the same first frame |
+
+### Isolate a board failure
+
+Use a bare board for the [standalone tests](arty-a7.md). Each image runs without loading a game or starting NuttX.
+
+| Host mode | FPGA target | What it isolates |
+|---|---|---|
+| [`lights`](arty-a7.md#at-the-bench) | `arty-a7-100t-lights` | JTAG, reset and the board clock without a CPU |
+| [`cpu`](arty-a7.md#at-the-bench) | `arty-a7-100t` | Base CPU, SRAM and UART echo |
+| [`rd32imd`](arty-a7.md#rd32imd-clock-and-cpi) | `arty-a7-100t-rd32imd` | Extended arithmetic, indexed reads and SRAM bank aliasing |
+| [`pixels`](arty-a7.md#sram-pixel-benchmark) | `arty-a7-100t-pixels` | CPU byte, word and textured stores to the index buffer |
+| [`tp1`](arty-a7.md#tp1-wall-and-floor-jobs) | `arty-a7-100t-tp1` | Wall and floor throughput on a shared SRAM port |
+| [`ddr3`](arty-a7-ddr3.md) | `arty-a7-100t-ddr3` | Full-chip memory and refresh checks without caches |
 
 The [standalone TP1 benchmark](arty-a7.md#tp1-wall-and-floor-jobs) uses a single-clock SoC with a 25 MHz CPU and 128 KiB SRAM. The [generic SPI and DMA](spi-dma.md) belong to a separate configuration. The LCD build uses a dedicated [transmitter](../../rtl/peripherals/spi/pico_lcd.v) with the shared [SPI byte shifter](../../rtl/peripherals/spi/spi_byte.v).
 
@@ -77,7 +92,7 @@ Use full little-endian words. TX takes 14–1,514 bytes and requires exactly the
 
 ### Indexed Ethernet video
 
-The [graphics bridge](../../rtl/soc/arty_graphics.v) uses the LCD register window at `0x400000a0`. The LCD-only guest reads PRESENT synchronously. After the TP1 fence the streaming guest checks STATUS bit 0 (idle). It writes PRESENT with 1 for the panel alone or 0 for mirrored video. STATUS bit 2 advertises panel-only support. On older images the guest waits for a viewer before posting any frame. The bridge latches the destination on queue admission, when the write completes. The bridge blocks later graphics accesses until [capture](../../rtl/soc/frame_capture.v) finishes and suppresses the second CPU response. Rendering can then resume against the live buffer.
+The [graphics bridge](../../rtl/soc/cached_graphics.v) uses the LCD register window at `0x400000a0`. The LCD-only guest reads PRESENT synchronously. After the TP1 fence the streaming guest checks STATUS bit 0 (idle). It writes PRESENT with 1 for the panel alone or 0 for mirrored video. STATUS bit 2 advertises panel-only support. On older images the guest waits for a viewer before posting any frame. The bridge latches the destination on queue admission, when the write completes. The bridge blocks later graphics accesses until [capture](../../rtl/soc/frame_capture.v) finishes and suppresses the second CPU response. Rendering can then resume against the live buffer.
 
 One snapshot holds the 320 × 200 indices and their palette until the selected readers finish. A panel-only frame never starts the packet engine or advances its sequence number. [Ethernet](../../rtl/peripherals/ethernet/indexed_scanout.v) gets priority on each memory request. If either reader is busy, the guest skips the next presentation for both. CONFIG halfword 28 bit 0 turns mirrored requests into Ethernet-only transfers for unpaced DEMO1. It resets to zero and leaves panel-only requests alone.
 
@@ -90,6 +105,10 @@ After each panel reset the parallel writer loads the [HSD 3.5-inch gamma 2.2 val
 
 On the first idle draw after a complete handshake, [firmware](../../firmware/nuttx/boards/common/scanout.h) writes two network-order header templates to CONFIG. Bits 21–16 select a halfword and bits 15–0 supply it. CONFIG writes while busy fault. Hardware reads the local snapshot, sums the UDP payload while writing it to a reserved TX slot, fills the header and commits the length last. No DDR round trip or per-packet CPU interrupt is involved. Two dedicated DMA slots and two software slots alternate at packet boundaries under contention. RX raises a level interrupt that stays masked until the worker drains the queue.
 
+A packet waits at most 4 to 8 ms for a free slot, depending on the CPU clock. The limit rounds 4 ms up to a power of two in clocks. That covers a video packet and a competing CPU packet at 10 Mb/s. A grant on the last clock wins. A timeout drops the rest of the Ethernet picture, consumes its sequence number and leaves the completion count unchanged. The panel finishes independently. A later picture can resume mirroring without a reset.
+
+The [scanout proof](../../tests/rtl/indexed_scanout/indexed_scanout_properties.svh) bounds Ethernet ownership by 51 × (wait limit + 1,314) CPU clocks. At 65 MHz a single wait lasts at most 262,144 clocks (4.03 ms). The conservative whole-picture bound is 13,436,358 clocks (207 ms) if the queue repeatedly stalls. A slow link can still [reduce the panel rate](../results/arty-stream.md#transmit-stalls-in-rtl-simulation).
+
 [Wire format and controls](../../src/doom-stream/README.md) · [Board and simulation results](../results/arty-stream.md)
 
 ## From power-on to the first pixel
@@ -97,7 +116,7 @@ On the first idle draw after a complete handshake, [firmware](../../firmware/nut
 1. **Configure.** The [board wrapper](../../rtl/boards/arty_a7_game.v) derives the clocks from 100 MHz. After PLL lock and the startup delay, the DDR controller calibrates. The graphics domain leaves reset before the CPU starts at zero. [LD4 through LD7](arty-a7-e1m1.md#run-on-hardware) show calibration, CPU release, DDR execution and halt.
 2. **Load.** The [standalone path](../../firmware/nuttx/README.md#standalone-boot-and-recovery) verifies a flash slot or falls back to UART. Over UART the [ROM loader](../../firmware/examples/arty-game-boot/main.c) receives blocks over the 500,000 baud UART, writes DDR, checks a digest by reading through the CPU data path and waits for the host to request execution. It jumps to `0x20000000`. Stores and instruction refills take the same queue. Keep the code immutable after entry because data writes do not invalidate the I-cache.
 3. **Draw.** The [game adapter](../../firmware/examples/doomgeneric/arty_tp1.c) stages columns, flats and lighting data on chip. A typical wall job references a local column. TP1 samples the texture, applies a colormap and writes an **8-bit palette index**. The CPU also writes pixels, including status-bar updates. Both preserve pixels the next frame leaves unchanged.
-4. **Capture.** [Firmware](../../firmware/examples/doomgeneric/benchmark_platform.c) fences TP1, then reads PRESENT. The [graphics bridge](../../rtl/soc/arty_graphics.v) waits for the previous transmission and orders capture behind older graphics writes. The [snapshot engine](../../rtl/soc/arty_lcd.v) reads 16,000 words through the priority CPU port, about 0.64 ms at 25 MHz. In parallel it copies 256 palette entries. The live frame and staging palette become reusable when PRESENT returns.
+4. **Capture.** [Firmware](../../firmware/examples/doomgeneric/benchmark_platform.c) fences TP1, then reads PRESENT. The [graphics bridge](../../rtl/soc/cached_graphics.v) waits for the previous transmission and orders capture behind older graphics writes. The [snapshot engine](../../rtl/soc/lcd_controller.v) reads 16,000 words through the priority CPU port, about 0.64 ms at 25 MHz. In parallel it copies 256 palette entries. The live frame and staging palette become reusable when PRESENT returns.
 5. **Transmit.** The 65 MHz display logic reads the private snapshot. Classic mode samples the whole 320 × 200 source into a centered 240 × 180 window. Palette lookup converts indices to RGB565. SPI sends commands at 8.125 MHz and pixels at up to 32.5 MHz. There is one snapshot, so a faster producer waits at the next PRESENT.
 
 ## What counts as complete?
@@ -106,8 +125,8 @@ The [CPU](rd32imd-core.md) has two data slots. The SoC adapter can accept a repl
 
 | Event observed by software | Established at that point | Still outstanding or unobserved |
 |---|---|---|
-| DDR store reply | Store entered the 16 × 64-bit [DDR FIFO](../../rtl/memory/arty_cache.v). | Controller acknowledgment can follow later. A cache hit can already see the write. |
-| Graphics store or TP1 GO reply | The validated write entered the 16 × 71-bit [graphics FIFO](../../rtl/soc/arty_graphics.v). | SRAM update, job acceptance and pixel writes can follow later. |
+| DDR store reply | Store entered the 16 × 64-bit [DDR FIFO](../../rtl/memory/line_cache.v). | Controller acknowledgment can follow later. A cache hit can already see the write. |
+| Graphics store or TP1 GO reply | The validated write entered the 16 × 71-bit [graphics FIFO](../../rtl/soc/cached_graphics.v). | SRAM update, job acceptance and pixel writes can follow later. |
 | `tp_fence()` returns successfully | An ordered STATUS read found TP1 idle with no sticky error. | The frame has yet to be captured for display. |
 | PRESENT read returns | Snapshot and palette are stable for scanout. | Transmission can overlap the next frame. PRESENT alone does not wait for TP1 jobs. |
 | LCD-only transfer count advances | The transmitter finished the window and released chip select. | The write-only panel cannot acknowledge visible output. |
@@ -121,14 +140,14 @@ Build `arty-boot-logic-estimate` and `arty-lcd-boot-logic-estimate` for the two 
 
 | Storage | Instances | Bits in total | Port contract |
 |---|---:|---:|---|
-| [Boot ROM](../../rtl/memory/arty_boot_rom.v) | 1 | 131,072 | One enabled 32-bit read. A literal wins over instruction fetch. |
+| [Boot ROM](../../rtl/memory/cached_boot_rom.v) | 1 | 131,072 | One enabled 32-bit read. A literal wins over instruction fetch. |
 | [Scratch and graphics SRAM](../../rtl/memory/sram.v) | 2 | 2,621,440 | 16,384 and 65,536 words, four byte enables per word. |
 | [Branch targets](../../rtl/cores/risc_doom/risc_doom_btb.v) | 1 | 3,520 | 64 × 55, one synchronous read and one write. Separate valid bits clear on reset. |
-| [Cache tags](../../rtl/memory/arty_cache_tags.v) | 2 | 20,480 | 1,024 × 13 and 512 × 14, including valid. Clear and install take priority over lookup. |
-| [Cache data](../../rtl/memory/arty_cache_lane.v) | 32 | 786,432 | Sixteen byte lanes per bank. The CPU reads or updates a byte. The controller clock writes fills. |
+| [Cache tags](../../rtl/memory/line_cache_tags.v) | 2 | 20,480 | 1,024 × 13 and 512 × 14, including valid. Clear and install take priority over lookup. |
+| [Cache data](../../rtl/memory/line_cache_lane.v) | 32 | 786,432 | Sixteen byte lanes per bank. The CPU reads or updates a byte. The controller clock writes fills. |
 | TP1 colormaps | 14 | 28,672 | Two pixel banks and twelve setup banks, each 64 × 32. |
-| [LCD snapshot](../../rtl/memory/arty_snapshot.v) | 1 | 524,288 | Graphics writes and the CPU clock reads in separate ownership intervals. |
-| [LCD palettes](../../rtl/memory/arty_palette.v) | 1 | 8,192 | Two 256 × 16 arrays. A copy transfers one entry per clock. A lookup returns the previous active color. |
+| [LCD snapshot](../../rtl/memory/dual_clock_ram.v) | 1 | 524,288 | Graphics writes and the CPU clock reads in separate ownership intervals. |
+| [LCD palettes](../../rtl/memory/frame_palette.v) | 1 | 8,192 | Two 256 × 16 arrays. A copy transfers one entry per clock. A lookup returns the previous active color. |
 
 The [estimate regression](../../tests/cmake/check_cached_estimate.py) checks elaborated array shapes, instance paths and final cell types. Headless has 52 macros with 3,591,616 bits. LCD has 54 with 4,124,096 bits. Small queues and the CPU register file are part of the synthesized logic count. The largest array mapped to logic is the 200 × 9 `texel_setup.starts` table. Before synthesis converts arrays into registers, the check rejects arrays above 1,800 bits outside declared macros. [Negative tests](../../tests/cmake/check_cached_mutations.py) exercise this limit and the macro checks using a copy of the LCD estimate.
 

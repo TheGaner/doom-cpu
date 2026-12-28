@@ -1,8 +1,8 @@
 // The graphics FIFO orders PRESENT behind framebuffer writes and the
 // firmware's TP1 fence. Its read reply transfers ownership of the complete
 // snapshot to the CPU clock domain. The next PRESENT waits for SPI idle.
-module arty_lcd
-    #(parameter integer CLOCK_HZ = 65000000)
+module lcd_controller
+    #(parameter integer CLOCK_HZ = 0)
     (input wire clk, reset, gfx_clk, gfx_reset,
      input wire configure, palette_write, present, launch,
      input wire [23 : 0] data,
@@ -15,6 +15,10 @@ module arty_lcd
      input wire source_valid,
      output wire captured,
      output wire lcd_clk, lcd_din, lcd_cs_n, lcd_dc, lcd_reset_n, lcd_bl);
+    if (CLOCK_HZ <= 0)
+    begin : invalid_clock
+        clock_hz_must_be_positive invalid();
+    end
 
     reg [3 : 0] settings, selected;
     always @(posedge clk)

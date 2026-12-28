@@ -3,8 +3,10 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -21,6 +23,52 @@ import verify_ddr3
 
 
 class ArtyTests(unittest.TestCase):
+    def test_route_deadline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "trial-board"
+            target.mkdir()
+            command = [
+                sys.executable,
+                "-B",
+                ROOT / "cmake/flows/xc7/route.py",
+                sys.executable,
+                "-c",
+            ]
+
+            def run(program, *args, limit="1"):
+                return subprocess.run(
+                    [*command, program, *args],
+                    cwd=target,
+                    env=dict(os.environ, DOOM_CPU_XC7_ROUTE_TIMEOUT=limit),
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+
+            for limit in ("0", "-1", "1.5", ""):
+                invalid = run("raise SystemExit(0)", limit=limit)
+                self.assertNotEqual(invalid.returncode, 0)
+                self.assertIn("DOOM_CPU_XC7_ROUTE_TIMEOUT", invalid.stderr)
+            self.assertEqual(
+                run("import sys; print(sys.argv[1])", "two words").stdout, "two words\n"
+            )
+            self.assertEqual(run("raise SystemExit(17)").returncode, 17)
+            stalled = run(
+                "import os, time\n"
+                "from pathlib import Path\n"
+                "Path('pid').write_text(str(os.getpid()))\n"
+                "Path('route.log').write_text('started\\nplacing cells\\n')\n"
+                "while True: time.sleep(60)",
+                "--seed",
+                "7",
+                "--log",
+                "route.log",
+            )
+            self.assertNotEqual(stalled.returncode, 0)
+            self.assertRegex(stalled.stderr, r"trial-board.*seed 7.*timed out.*placing cells")
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int((target / "pid").read_text()), 0)
+
     def test_flash_clock(self):
         pins = [
             "CFG.STARTUP.USRCCLKO_CONNECTED",
@@ -294,10 +342,18 @@ class ArtyTests(unittest.TestCase):
                 report.write_text(json.dumps({"fmax": {"clk": rate}}))
                 verify.check_clock(report, target)
 
-            check(25, 25, 25)
-            check(52, 52, 52)
+            # A one-picosecond margin passes. nextpnr rejects an exact tie.
+            for target, constraint in [
+                (25, 25),
+                (52, 52),
+                (52, 52.00208282470703),
+                (65, 65.00260162353516),
+            ]:
+                with self.subTest(target=target, constraint=constraint):
+                    check(target, constraint, 1_000_000 / (1_000_000 / constraint - 1))
+                    with self.assertRaises(ValueError):
+                        check(target, constraint, constraint)
             # Routed single-precision constraints for the PLL and DDR3 clock.
-            check(52, 52.00208282470703, 52.00208282470703)
             check(60, 60.00239944458008, 61)
             check(83.333333, 83.33333587646484, 86)
             verify.check_clocks(report, verify.parse_clocks(["clk=83.333333"]))

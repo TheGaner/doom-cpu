@@ -10,7 +10,7 @@ Only a matching slot can certify that the live request cannot fault. It can make
 
 The [local memory adapter](../../rtl/soc/risc_doom_soc.v) presents the live PC and data address. Its ROM, SRAM, UART, SPI and DMA slots guarantee success. TP0 and TP1 use their permission decoder. Data loads have priority on the shared ROM port. A configuration with no ROM window retains the external instruction port for all fetch addresses.
 
-The [cached memory adapter](../../rtl/soc/arty_game_soc.v) presents a registered fetch PC and a held data address. A scratch or DDR load can also start directly from the live address at acceptance. If DDR stalls, the adapter retries from the held address. Only scratch, graphics SRAM and DDR qualify for the early no-fault promise. MMIO and stores always wait for the held offer. A previous response can release the slot on the same edge as its replacement.
+The [cached memory adapter](../../rtl/soc/cached_soc.v) presents a registered fetch PC and a held data address. A scratch or DDR load can also start directly from the live address at acceptance. If DDR stalls, the adapter retries from the held address. Only scratch, graphics SRAM and DDR qualify for the early no-fault promise. MMIO and stores always wait for the held offer. A previous response can release the slot on the same edge as its replacement.
 
 Build `local-adapter-proof` to check every distinct registered local layout. The [proof](../../tests/rtl/soc/Proof.cmake) replaces the CPU with a master that holds stalled, aligned requests. The [monitor](../../tests/rtl/soc/adapter_properties.svh) checks the responding device, one-cycle reply after acceptance, fault status, success promises and cancellation on reset. It takes the expected TP fault from the device's own permission decoder. Unit and firmware tests check register permissions independently. The proof leaves array outputs arbitrary and makes no claim about when a stalled request will be accepted.
 
@@ -83,6 +83,7 @@ The sections above describe the default selection of every `RISC_DOOM_UARCH_*` k
 | Knob value | Timing difference from the default |
 |---|---|
 | `fetch=serial` | One instruction slot. Every response enters the buffer, and fetch waits one idle cycle after decode takes or discards it. Independent instructions retire four clocks apart. |
+| `fetch_skid=buffered` | Pipelined fetch can hold one packet before decode without adding a credit or a cycle. The [comparison proof](../../tests/rtl/risc_doom/fetch/skid_compare.sv) checks the same requests, predictions and deliveries as the default direct path. |
 | `fetch_depth=3,4,5` | Pipelined fetch can keep more requests in flight across a longer instruction path. A redirect drains stale responses in request order. |
 | `forwarding=none` | Decode stalls while EX, MEM, the completion queue or WB holds a writer of a source register, then reads the register file after the writeback edge. No operand is deferred to a load slot. |
 | `load_bypass=registered` | The LSU captures every response and offers completion on the following cycle. |
@@ -122,7 +123,7 @@ The [irq_timer](../../rtl/peripherals/irq_timer/irq_timer.v) accepts one aligned
 
 One owner writes both halves with interrupts masked. The staged word and deadline reset to all ones. A deadline of all ones disables the timer. On each running edge except a commit, the timer samples whether the unsigned count has reached the active deadline. This adds one clock of latency. An overdue deadline reasserts on the edge after commit. Do not schedule across the 64-bit wrap.
 
-IRQ is high while any enabled level is high outside reset. Masking and reading leave sources intact. Acknowledge external levels at the device. The [transition proof](../../tests/rtl/irq_timer/irq_timer_properties.svh) checks every starting count, including low-word carry, and the [bus regression](../../tests/rtl/irq_timer/irq_timer_test.cpp) checks consecutive accesses and interrupt timing.
+Outside reset, IRQ reports the enabled levels sampled one clock earlier. Masking and reading leave sources intact. Acknowledge external levels at the device. Acknowledging the last event must clear its level on the accepting edge. With a direct one-cycle reply and load bypass, the CPU can take an interrupt two clocks after acceptance. Another IRQ register would let a stale level trigger a trap at that boundary. The [transition proof](../../tests/rtl/irq_timer/irq_timer_properties.svh) checks every starting count, including low-word carry, and the [bus regression](../../tests/rtl/irq_timer/irq_timer_test.cpp) checks consecutive accesses and interrupt timing.
 
 ## Input levels
 
