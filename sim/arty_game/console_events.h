@@ -23,7 +23,7 @@ class ConsoleEvents
     unsigned stop_samples = 0;
     uint8_t tx_byte = 0;
 
-    // SPI pins settle after eval. Keep the same pre-edge timestamp and
+    // Panel pins settle after eval. Keep the same pre-edge timestamp and
     // counters for both the CPU inputs and the resulting pin transitions.
     struct Edge
     {
@@ -119,6 +119,11 @@ class ConsoleEvents
         }
     }
 
+    void tft(uint32_t digest)
+    {
+        record("tft_end", 0, digest);
+    }
+
     void panel(const PicoLcd &lcd)
     {
         using Event = PicoLcd::Event;
@@ -185,6 +190,12 @@ class ConsoleEvents
             displayed = 0;
             return;
         }
+#ifdef CACHED_STREAM
+        // Observe the destination the guest requested, independently of
+        // which scanout engines the bridge ultimately starts.
+        if (SOC(video__DOT__accepted) && SOC(video__DOT__present))
+            record("stream_present", 0, SOC(data));
+#endif
 #if SIMULATE_LCD && defined(CACHED_CONSOLE)
 #define VIDEO(net) SOC(video__DOT__##net)
 #define DISPLAY(net) VIDEO(with_lcd__DOT__display__DOT__##net)
