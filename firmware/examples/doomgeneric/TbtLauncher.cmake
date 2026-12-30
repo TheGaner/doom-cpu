@@ -1,0 +1,123 @@
+# The optional image shares the console's kernel, game objects and memory map.
+function(add_tbt_launcher)
+    set(ui "${PROJECT_SOURCE_DIR}/firmware/nuttx/launcher")
+    set(name nuttx-tbt)
+    set(out "${PROJECT_BINARY_DIR}/targets/${name}")
+    file(CONFIGURE OUTPUT "${out}/memory.ld" CONTENT "@regions@" @ONLY)
+    set(facts TBT_OS="${VERSION}" TBT_MHZ="${CACHED_CPU_MHZ}" TBT_BAUD="${CACHED_BAUD}")
+    set(meter_dir "${PROJECT_BINARY_DIR}/targets/power-meter")
+    set(art_dir "${out}/art")
+    set(art "${art_dir}/phobos.inc")
+    set(mark "${art_dir}/uac.inc")
+    add_custom_command(
+        OUTPUT "${art}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${art_dir}"
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${ui}/pack_uac.py" "${doomgeneric_wad}" "${art}"
+        DEPENDS "${ui}/pack_uac.py" "${ui}/pack_mark.py" doomgeneric-wad "${doomgeneric_wad}"
+        VERBATIM
+    )
+    add_custom_command(
+        OUTPUT "${mark}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${art_dir}"
+        COMMAND "${Python3_EXECUTABLE}" -I -B "${ui}/pack_mark.py" "${doomgeneric_wad}" "${mark}"
+        DEPENDS "${ui}/pack_mark.py" doomgeneric-wad "${doomgeneric_wad}"
+        VERBATIM
+    )
+
+    # Only engine code allocates from the private game heap.
+    list(APPEND platform console_home.c)
+    compile_nuttx_game(
+        "${out}"
+        -DTBT_LAUNCHER=1
+        "-I${ui}"
+        -Dmalloc=game_malloc
+        -Dcalloc=game_calloc
+        -Drealloc=game_realloc
+        -Dfree=game_free
+        -Dstrdup=game_strdup
+    )
+    set(inputs ${objects} ${ARCHIVES} "${rd32i_builtins_archive}")
+    set(objects "")
+    list(TRANSFORM facts PREPEND "-D" OUTPUT_VARIABLE definitions)
+    set(ui_options
+        "@${FLAGS}"
+        "-I${ui}"
+        "-I${meter_dir}"
+        "-I${art_dir}"
+        "-I${output}"
+        "-I${ui}/../boards/common"
+        "-I${ui}/../apps"
+        "-I${CMAKE_CURRENT_SOURCE_DIR}"
+        "-I${PROJECT_SOURCE_DIR}/src/doom-stream"
+        "-I${PROJECT_SOURCE_DIR}/firmware/examples/arty-game-boot"
+        -DTBT_LAUNCHER=1
+        ${definitions}
+    )
+    foreach(
+        unit
+        IN
+        ITEMS
+            uac
+            telemetry
+            power
+            meter
+            rd32_devices
+            devices
+            monitor
+            launcher
+            foreground
+            session
+            supervisor
+            game_heap
+            console_session
+    )
+        set(source "${ui}/${unit}.c")
+        if(unit STREQUAL "meter" OR unit STREQUAL "rd32_devices")
+            set(source "${ui}/../boards/common/${unit}.c")
+        elseif(unit STREQUAL "console_session")
+            set(source "${ui}/../apps/${unit}.c")
+        endif()
+        doom_cpu_compile_source(
+            "${unit}"
+            "${source}"
+            "${out}"
+            Os
+            OPTIONS ${ui_options}
+            DEPENDS ${provider} "${FLAGS}" "${output}/soc.h" ${art} ${mark}
+        )
+        list(APPEND objects "${out}/${unit}.o")
+    endforeach()
+    # Only the supervisor can spawn a game on scratch. Shell commands
+    # run on standard NuttX task stacks, even when invoked in background.
+    list(REMOVE_ITEM LINK_OPTIONS --wrap=task_spawn)
+    doom_cpu_link_rom(
+        "${name}"
+        "${out}"
+        "${SCRIPT}"
+        INPUTS ${objects} ${inputs}
+        OPTIONS ${LINK_OPTIONS} --wrap=nsh_initialize
+    )
+    nuttx_game_image("${name}" "${out}" "${provider}" private ${objects} ${inputs})
+
+    include("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/TbtCold.cmake")
+    if(BUILD_TESTING)
+        include("${PROJECT_SOURCE_DIR}/tests/firmware/Tbt.cmake")
+        add_tbt_tests(
+            "${name}"
+            "${out}"
+            "${ui}"
+            WAD "${doomgeneric_wad}"
+            SCRIPT "${SCRIPT}"
+            SLOT "${cold}/slot.bin"
+            PREVIEW "${art}" "${ui}/uac.c"
+            ART "${art_dir}"
+            MARK "${mark}"
+            METER "${meter_dir}"
+            HOST_DEFINITIONS ${facts}
+            GUEST_OPTIONS ${options}
+            GUEST_DEPENDS ${provider} "${FLAGS}" "${output}/soc.h"
+            LINK_INPUTS ${objects} ${inputs}
+            LINK_OPTIONS ${LINK_OPTIONS} --wrap=nsh_initialize
+        )
+    endif()
+endfunction()

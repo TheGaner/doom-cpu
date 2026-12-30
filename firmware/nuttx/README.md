@@ -93,7 +93,7 @@ Wait for `nsh>`, then use `exit` to log out. Leave the host address in place whi
 | `ifconfig` | `eth0` address, mask and protocol counters |
 | `ls /proc/net` | Interface, protocol statistics and TCP/UDP tables |
 
-The network image uses the [board timer](boards/common/tick.c) to charge elapsed microseconds to the [running task](arch/rd32i/src/dispatch.c) at interrupts, switches and exit. Interrupt time belongs to the interrupted task. This avoids sampling `lpwork` just as the scheduler wakes it to poll Ethernet. NuttX decays the totals, and each row of `ps` is read separately.
+The network image uses the [board timer](boards/common/tick.c) to charge elapsed microseconds to the [running task](arch/rd32i/src/dispatch.c) at interrupts, switches and exit. The [conversion](boards/common/timer_scale.h) carries fractional ticks across scheduling events, including a wrap of the low counter word. Interrupt time belongs to the interrupted task. This avoids sampling `lpwork` just as the scheduler wakes it to poll Ethernet. NuttX decays the totals, and each row of `ps` is read separately.
 
 [`rdperf`](apps/rdperf.c) samples all eight hardware counters around a 100 ms sleep. The actual interval includes wakeup latency. Counts include idle, interrupts and other tasks. RD32IMD spins in [idle](arch/rd32i/src/rd32imd/idle.c), so a high instruction count can coincide with low CPU load. The two wait counts can overlap. See the [measurements](../../docs/results/arty.md#nuttx-ethernet-shell).
 
@@ -144,6 +144,95 @@ cmake --build --preset default --target arty-a7-100t-stream-tft
 Keep JP1 open for volatile testing. For [standalone boot](#standalone-boot-and-recovery), install the verified TFT configuration at offset zero. If the streaming slot already matches, leave it and the separate shell slot intact. After full flash readback, disconnect power, fit JP1 and reconnect with all switches off. Expect color bars followed by E1M1 without a cable, viewer or host upload.
 
 Before switching displays, disconnect power and open JP1. Remove the old display and restore the matching FPGA configuration before enabling automatic boot again.
+
+### TBT console
+
+DOOM OS is the optional NuttX console that launches the game and returns to Home. TBT is its build target and serial protocol prefix. The Union Aerospace Corporation (UAC) interface uses the Phobos map to navigate between destinations on the parallel TFT.
+
+```sh
+cmake --preset default -DDOOM_CPU_TBT_LAUNCHER=ON -DDOOM_CPU_NUTTX_TESTS=ON
+cmake --build --preset default --target tbt-home-test tbt-ownership-test tbt-deferred-inputs \
+  tbt-preview tbt-power-test power-meter-test-inputs
+ctest --test-dir build -R '^(doom[.]tbt[.]|arty_power_tft[.])' --output-on-failure
+cmake --build --preset default --target check-nuttx-tbt-uac-boot-rtl check-nuttx-tbt-rtl \
+  check-nuttx-tbt-sessions-rtl check-nuttx-tbt-stress-rtl check-nuttx-tbt-home-rtl check-nuttx-tbt-viewer-rtl \
+  check-nuttx-tbt-rejoin-rtl check-nuttx-tbt-cold-rtl \
+  check-nuttx-tbt-devices-rtl check-nuttx-tbt-pace-rtl
+```
+
+The `nuttx-tbt` target builds the single UART image at `build/targets/nuttx-tbt/nuttx-tbt.bin`. Its splash animation starts after the loader has verified the upload. The hosted guest suite builds the preview and runs the native tests. The preview checks every frame for unpainted pixels. The hosted NuttX suite checks the splash and Home at the panel pins, starts a game with BTN0, pauses, resumes, quits to Home and relaunches. The longer local [pin test](../../tests/firmware/check_tbt.py) also compares navigation, detail screens and Hangar against the host renderer, then checks the E1M1 opening and an interactive serial shell.
+
+For a volatile run with operator approval, follow the [TFT setup](#parallel-tft-shield) with JP1 open and only SW3 on. Leave Ethernet disconnected or use the direct cable. Run `python3 tools/arty/bringup.py nuttx-tbt --ask-panel` and lower SW3 when the menu appears. The loader checks the UART greeting. Confirm the picture separately.
+
+Tap **BTN2** for the next destination or **BTN3** for the previous one. Release **BTN0** to select **PLAY**, **INFO** or **SHELL**. Play opens the Hangar door before E1M1. **BTN1** leaves a detail page. SW2 skips the splash and initial menu. SW3 still selects ROM recovery.
+
+#### Console devices
+
+The launcher [registers four NuttX character drivers](boards/common/rd32_devices.c) before the splash, including when SW2 skips Home. These are board-specific interfaces for the flat build. The stock games keep their existing startup. The [supervisor](launcher/devices.c) opens the devices once and keeps the handles across game exits. If startup fails it releases its own handles and registrations and leaves NSH available.
+
+Each read returns one [complete record](boards/common/rd32_devices.h). A short buffer gives `EMSGSIZE`.
+
+| Path | Read result | Access |
+|---|---|---|
+| `/dev/rdpanel0` | `struct rd32_panel` with dimensions, idle status, panel-only capability and network frame count | Only the single `O_RDWR` handle gets the indexed pixel address. Other readers get a null address. |
+| `/dev/rdbuttons0` | `struct rd32_keys` with raw pins, debounced levels, last change time in timer ticks, queue peak and resync count | Observing the existing sampler leaves queued transitions for the foreground owner. |
+| `/dev/rdpower0` | `struct rd32_power` with cumulative microjoules, sample count, epoch and sensor values | Reads return `ENODEV` on an unmetered SoC or `EAGAIN` before the first valid epoch. |
+| `/dev/rdperf0` | `uint32_t[COUNTERS]` in `enum counter` order | One latch captures cycles, retired instructions and both cache counter groups together. |
+
+The panel writer draws into the 320 × 200 buffer, writes a complete RGB888 palette when needed and submits [`RD32_PANEL_PRESENT`](boards/common/rd32_io.h) for local display. Palette writes and submissions return `EAGAIN` while busy. A second writer gets `EBUSY`. This ownership rule coordinates cooperating tasks in a shared address space.
+
+Live Stats reads through the file handles. During play the foreground owner uses the same board routines directly for display, input and frame accounting. The [pace test](../../tests/firmware/check_tbt_pace.py) checks for device file operations during play and compares render work and TFT output with the [pre-driver baseline](../../docs/results/nuttx.md#console-drivers).
+
+#### UAC live statistics
+
+Open **INFO** and tap **BTN0** again for **Live Stats**. Tap **BTN2** or **BTN3** to change pages. Once the first sample arrives, **BTN0** holds it across all pages. Tap again to start a fresh interval. **BTN1** returns to Info. No viewer or Ethernet cable is required.
+
+| Page | Reading |
+|---|---|
+| Core Trace | The [eight counters](../../rtl/soc/perf_counters.v) cover the interval shown in milliseconds. IPC and CPI are instructions per clock and clocks per instruction. MIPS uses the configured CPU clock. Counts include idle, interrupts and the monitor itself. Cache wait cycles overlap. Hit percentages truncate to three decimal places. |
+| Kernel | CPU busy uses the scheduler's decaying non-idle time, independent of instruction throughput. Stack bytes sum the task stack capacities. Heap statistics describe the NuttX allocator. The reserved game arena remains allocated between sessions. |
+| I/O Status | The nine input bits are raw synchronized levels. Queue peak and resyncs come from the button driver. Net frames count completed [indexed transmissions](../../rtl/peripherals/ethernet/indexed_scanout.v). Local panel updates do not advance that register. The protocol rows show NuttX counters, which can wrap. They cannot indicate physical link state. |
+| Power | Play, quit to Home, then open the monitor to see the last run. The chart shows the last 48 render intervals. Mean time, FPS, cycles and retired instructions cover the run. With a continuous 5 V energy reading, the page shows millijoules per rendered frame, joules, mean watts and millions of instructions per joule. |
+| Rail Load | With board sensors, the chart tracks input power. The 5 V reading already includes the shared core and block RAM rail. Core power is estimated from core voltage and combined current. Jack / Bat is the external supply voltage. |
+| Silicon | With internal sensors, the chart tracks die temperature. The table shows observed minima, current readings and maxima for the die and three supply voltages. Swing is the difference between the high and low readings. |
+| Load Profile | With an energy meter, the bars compare mean power for the latest completed Home and pause waits and the entire active run. The E1M1 row counts the portion of play whose frames ended in that level, including partial attempts. |
+
+The [sampler](launcher/telemetry.c) takes a counter snapshot about every quarter second while Live Stats runs and reads the OS and device statistics in succession. Only the eight hardware counters latch together. Starting a fresh interval clears the sensor charts and extrema. A dash indicates an unavailable reading. The [UAC mark](launcher/pack_mark.py) comes from the pinned IWAD at build time.
+
+The [run meter](launcher/power.c) records each completed draw after the renderer finishes, even if the panel is busy. Startup, the launcher pause screen and the restored frame are excluded. The last complete frame ends the interval. The monitor derives elapsed time, frame rate and MIPS from the generated timer rate in hertz. Keep the guest paired with the FPGA clock it was built for. Starting a fresh monitor interval preserves the run. The [metered TFT](../../docs/architecture/arty-a7-soc.md#energy-meter) build adds live readings. On older hardware Power shows frame timing and marks the meter offline. The other three sensor pages appear only with data from [the board meter](boards/common/meter.c). A missing energy sample invalidates the affected interval. The [native test](../../tests/firmware/tbt_host/instruments.c) checks raw energy and temperature conversion. The [DRP test](../../tests/rtl/power_meter/drp.sv) checks XADC channel order and recovery from interrupted reads.
+
+Build `arty-a7-100t-power-tft` with `nuttx-tbt` or its standalone slot for energy measurements. After playing, quit to Home, enter **INFO → Live Stats** and tap **BTN2** three times for **POWER**. The amber number is mean 5 V bus energy in millijoules per completed draw. The smaller green number is the shared core and block RAM contribution in the same units. The bus already includes that load. These readings include time between draws and use no idle subtraction.
+
+After a metered game exits, the shell prints `TBT POWER`. The frame count is decimal. The remaining totals are hexadecimal. Divide `board_uj` or `core_uj` by 1000 and by the frame count to reproduce the display. Use `ticks` and `samples` to compare the CPU timer with the hardware integration cadence. Interrupted intervals fall back to frame timing.
+
+#### Standalone slot
+
+The separate `arty-tbt-slot` target builds `build/targets/arty-tbt-slot/slot.bin` for the [game slot](#standalone-boot-and-recovery). You can build the slot and run the [cold boot test](../../tests/firmware/check_tbt_cold.py) without a board. Keep the two records together. The ROM verifies the first RD01 record containing the executable. The [launcher](launcher/cold.c) copies the second record into the IWAD region in DDR. The bar tracks the copy and lights its final cell only after readback passes. A missing or damaged second record leaves the shell available and disables Play. Set SW3 and reset to enter recovery. The stock slots and the separate shell slot keep their existing layouts.
+
+#### Home during play
+
+Hold **BTN2 + BTN3** together on the board for 600 ms. Release both when the pause page appears. This also works inside Doom's menu or while Doom itself is paused.
+
+| To | On the pause page |
+|---|---|
+| Resume | Tap **BTN0** on Resume, or **BTN1** from either page. |
+| Quit to the launcher | Tap **BTN2** or **BTN3** to switch to Quit, then tap **BTN0** to confirm. |
+
+The serial and Telnet shells stay live. While paused, `doom` reports that the console is busy and `doom quit` ends the game. Use `doom` at the launcher to start a fresh E1M1. The viewer disconnects at Home and can rejoin after resume or relaunch. Release held controls before using them again. Turn a slide switch off and back on to repeat its action.
+
+The [pause path](../examples/doomgeneric/console_home.c) runs in the game task between frames. It saves the indexed picture in the private game heap, keeps a copy of the current palette and restores both before restarting the tic clock. If the snapshot does not fit, play continues. See the [simulation results](../../docs/results/nuttx.md#tbt-home-and-relaunch).
+
+The [session state](launcher/session.c) records requests from the shell. The [foreground owner](launcher/foreground.c) controls the display, palette and button queue together. It masks held buttons on transfer and waits for outstanding panel work before handing the screen over. A stalled panel cancels the transfer. An operation by the wrong owner takes the session offline until reset.
+
+The [supervisor](launcher/supervisor.c) owns the stream listener and lends one child the scratch stack. After the child disappears it drains TP1, checks the guard and resets the [game heap](launcher/game_heap.c), keeping its backing memory reserved for relaunch. A failed check blocks relaunch until reset. Leave the supervisor running. Use `doom quit` for normal shutdown. NuttX installs signal handlers on first dispatch, so a kill sent before the child runs can be ignored. Killing the supervisor requires reset.
+
+The [foreground owner](launcher/foreground.c) controls the indexed frame, palette, display requests and debounced button queue. A handoff waits for the panel and drains outstanding game drawing before the menu writes. The first input packet from a viewer establishes its starting keys and mouse position. Menu updates go to the panel only. Touch and SD remain unused.
+
+The [Phobos console](launcher/uac.c) draws into the 320 × 200 indexed buffer. The TFT displays it at 320 × 240. The [packer](launcher/pack_uac.py) uses the same shareware IWAD as the game. It extracts the UAC emblem from DOOR2_1 and packs the launcher art into the first record so the splash can appear while the game data loads. The generated atlas stays in the build directory.
+
+The launcher and the monitor share [drawing primitives](launcher/indexed_draw.h). The [preview](../../tests/firmware/tbt_preview.c) gives each frame a name. For an intentional visual change, verify the affected panel pictures and explain the corresponding digest changes in the same commit. The [frame check](../../tests/firmware/check_tbt.py) also verifies the progress cells and Hangar door motion independently.
+
+Navigation pans WIMAP0 and its episode-one lights beneath a slower grid and a fixed instrument frame. The crosshair starts on the original Hangar node. At launch, DOOR2_1 rises between DOORTRAK rails to reveal SKY1. The jambs use W28_5 and W46_38. Animation stops when the selection settles, and the launcher does no rendering during play.
 
 ## CTest
 
@@ -258,7 +347,7 @@ Run `check-nuttx-game-memory` and `check-nuttx-game-strings` on the interpreter 
 
 The [external application](apps/CMakeLists.txt) registers `doom` with the shell. The [spawn hook](apps/game_stack.c) claims the stack at the bottom of scratch before NuttX writes any task state. A failed spawn returns the claim. After a successful spawn the stack belongs to that task until reboot. Invalid and duplicate invocations get independent heap stacks, and the engine refuses to start there.
 
-The owner [initializes engine globals](apps/game_memory.c) with interrupts enabled. The [build check](check_deferred.py) permits only [`doom_run` and `doom_release`](apps/game.h) across this boundary. Keep the shell and game at the same FIFO priority. The game must yield or block to let the shell run.
+The owner [initializes engine globals](apps/game_memory.c) with interrupts enabled. The [build check](check_deferred.py) permits only [`doom_run` and `doom_release`](apps/game.h) across this boundary. Both launcher images explicitly select the private heap check, which rejects direct allocator imports from deferred objects. The single-run images use the system heap. Keep the shell and game at the same FIFO priority. The game must yield or block to let the shell run.
 
 On exit, the owner stops input. Until initialization finishes it must leave the engine untouched. Once ready, it also [polls TP1 status](../examples/doomgeneric/console_display.c) for at most one game tic. The ordered read follows posted writes. Cleanup must work during a signal or engine error, so it uses the hardware counter and never sleeps or prints. A timeout or TP1 error turns an otherwise successful exit into failure. The shell remains usable. Reboot before reusing graphics memory.
 

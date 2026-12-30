@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #include "console_buttons.h"
-#include "buttons.h"
+#include "console_port.h"
 
 /* Keep one private copy across command cutoffs. The producer can fill
  * its entire queue while a tap is waiting for its release command. */
 static struct button_sample front;
-static bool pending;
+static bool pending, lost;
 static unsigned initial_resyncs;
 
 void console_buttons_start(struct console_game *game, uint32_t hz)
@@ -33,8 +33,10 @@ bool console_peek(struct input_sample *sample)
     {
         /* A resync supplies the latest held state at confirmation time.
          * The board counts it even if that state matches the old mask. */
-        if (rd32_buttons_take(&front) == BUTTON_EMPTY)
+        enum button_result result = game_take(&front);
+        if (result == BUTTON_EMPTY)
             return false;
+        lost = result == BUTTON_RESYNC;
         pending = true;
     }
     *sample = (struct input_sample){front.at, front.held};
@@ -43,12 +45,14 @@ bool console_peek(struct input_sample *sample)
 
 void console_pop(void)
 {
+    game_edge(front, lost);
     pending = false;
 }
 
 struct input_sample console_resync(void)
 {
     pending = false;
-    struct button_sample start = rd32_buttons_flush();
+    struct button_sample start = game_sync();
+    game_edge(start, true);
     return (struct input_sample){start.at, start.held};
 }

@@ -170,7 +170,7 @@ class Viewer(Peer):
 
 
 @contextmanager
-def network(game, simulator, rom, trace, pcs, mirror, link="--mii"):
+def network(game, simulator, rom, trace, pcs, mirror, link="--mii", dialog=None, pins=None):
     entry, *_ = pcs
     cmd = [
         simulator,
@@ -178,6 +178,8 @@ def network(game, simulator, rom, trace, pcs, mirror, link="--mii"):
         "--console",
         game,
         "--preload",
+        *(["--pins", pins] if pins else []),
+        *(["--dialog", dialog] if dialog else []),
         "--events",
         trace,
         ",".join(pcs),
@@ -186,7 +188,7 @@ def network(game, simulator, rom, trace, pcs, mirror, link="--mii"):
         "--stop-after-frames",
         "1",
         "--cycles",
-        "260000000",
+        "440000000" if pins else "260000000",
     ]
     with subprocess.Popen(cmd, cwd=rom, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
         try:

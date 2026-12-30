@@ -278,6 +278,11 @@ if(BUILD_TESTING)
             doom-status-number-test
             doom-command-test
             doom-level-test
+            tbt-preview
+            tbt-deferred-inputs
+            tbt-ownership-test
+            tbt-home-test
+            tbt-power-test
     )
         if(TARGET ${test})
             add_dependencies(doom-test-inputs ${test})
