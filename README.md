@@ -52,7 +52,7 @@ Run each with `cmake --build --preset default --target <name>`. None needs a boa
 | `check-host` | Tools, interpreter, fixtures and viewer | Node.js 20 for media |
 | `check-rtl-ci` | Standalone RTL suites, lint, coverage and registered proofs | Pinned tools built on first use |
 | `check-mapped-cores` | Directed and randomized programs on RD32I and RD32IMD cell netlists | Nangate45 files fetched on demand |
-| `check-guest-ci` | Firmware and board regressions, full interpreted DEMO1, E1M1, cached timing and BTN0 | Both submodules, PyYAML and the game inputs |
+| `check-guest-ci` | Firmware and board regressions, full interpreted DEMO1, E1M1, cached timing and BTN0 | Both submodules, PyYAML, the game inputs and `libatomic` on Linux |
 | `check-project` | Integration tests including the compiler suites | Both submodules, PyYAML and the game inputs |
 | `check-rd32i-{mc,link,codegen,clang}` | One LLVM suite | LLVM submodule |
 | `check-doom-index[-<profile>]` | Indexed game regression for a [local SRAM profile](docs/guides/simulate.md#doom) | Both submodules and the game inputs |
@@ -61,9 +61,10 @@ Run each with `cmake --build --preset default --target <name>`. None needs a boa
 | `check-nuttx` | Verify the [NuttX port](firmware/nuttx/README.md), staged sources and configuration | Opt-in download on first use |
 | `check-nuttx-telnet` | Exercise the [Ethernet shell](firmware/nuttx/README.md#direct-ethernet-shell) and hardware counters over simulated MII | No board or host network setup |
 | `check-nuttx-flash-net` | Boot the [network slot](firmware/nuttx/README.md#standalone-boot-and-recovery) over simulated SPI, verify fallback and reconnect over Ethernet | No board or host network setup |
-| `check-nuttx-ci` | Run [NuttX checks](firmware/nuttx/README.md#ctest) including Ethernet, offline TFT boot and live streaming in simulation | Configure with `-DDOOM_CPU_NUTTX_TESTS=ON` |
+| `check-nuttx-ci` | Run [NuttX checks](firmware/nuttx/README.md#ctest) including Ethernet, offline TFT boot, streaming and the optional [Home round trip](firmware/nuttx/README.md#home-during-play) in simulation | Configure with `-DDOOM_CPU_NUTTX_TESTS=ON`. Add `-DDOOM_CPU_TBT_LAUNCHER=ON` for Home. |
 | `doom-stream`, `check-nuttx-doom-stream-live-rtl` | Build the [Ethernet client](firmware/nuttx/README.md#ethernet-game) or check two-way play and mirrored video at the MII and LCD pins | SDL2 for the client, NuttX and Verilator for the test |
 | `arty-a7-100t-stream-tft`, `check-nuttx-doom-stream-live-tft-rtl` | Build the [parallel shield mirror](firmware/nuttx/README.md#parallel-tft-shield) or compare its pixels with Ethernet in simulation | OpenXC7 for the board image, NuttX and Verilator for the test |
+| `check-nuttx-tbt-rtl` | Drive the [TBT launcher](firmware/nuttx/README.md#tbt-console) with simulated buttons and check the TFT, E1M1 and NuttShell | Configure with `-DDOOM_CPU_TBT_LAUNCHER=ON` |
 | `check-nuttx-doom-walk-rtl` | Play and restart E1M1 through [simulated controls](firmware/nuttx/README.md#game-task) | NuttX and game inputs |
 | `check-nuttx-doom-demo1-rtl` | Measure [headless DEMO1 throughput](firmware/nuttx/README.md#measure-demo1-in-simulation) on NuttX | NuttX and game inputs |
 | `check-arty-ci` | Board logic, memory checks, reset, boot and LCD bars | LLVM and pinned DDR sources |

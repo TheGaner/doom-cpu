@@ -6,20 +6,15 @@
 #include "irq_timer.h"
 #ifdef ARTY_LCD
 #include "../arty-game-boot/lcd.h"
+#include "console_port.h"
 #include "i_video.h"
 #ifdef ARTY_STREAM
 #include "ethernet.h"
 #include "protocol.h"
-#include "scanout.h"
+#include "rd32_display.h"
 #include <nuttx/config.h>
 #include <string.h>
 
-// STATUS advertises support for panel-only posted PRESENT writes.
-enum
-{
-    HAS_PANEL_ONLY = 1 << 2,
-    PRESENT_PANEL_ONLY = 1
-};
 static uint8_t destination[6];
 static uint32_t session;
 static enum
@@ -47,29 +42,31 @@ void stream_detach(bool keep_panel)
 
 void I_SetPalette(byte *palette)
 {
-    lcd_set_palette(palette);
+    game_palette(palette);
 }
 #endif
 
 void DG_DrawFrame(void)
 {
     tp_fence();
+#ifdef TBT_LAUNCHER
+    home_drawn();
+#endif
 #ifdef ARTY_STREAM
     if (output == DISABLED)
         return;
-    uint32_t status = lcd[LCD_STATUS];
+    uint32_t status = rd32_panel_status();
     if (!(status & LCD_IDLE))
         return;
     if (output == CONFIGURE)
     {
-        scanout_headers(lcd + LCD_CONFIG, destination, rd32_ethernet_address(),
-                        CONFIG_NETINIT_IPADDR, STREAM_PEER, STREAM_VIDEO,
-                        session);
+        game_stream(destination, rd32_ethernet_address(), CONFIG_NETINIT_IPADDR,
+                    STREAM_PEER, STREAM_VIDEO, session);
         output = MIRROR;
     }
     // Older FPGA images always transmit, even without valid headers.
-    if (output == MIRROR || (status & HAS_PANEL_ONLY))
-        lcd[LCD_PRESENT] = output == MIRROR ? 0 : PRESENT_PANEL_ONLY;
+    if (output == MIRROR || (status & LCD_HAS_PANEL_ONLY))
+        game_present(output == MIRROR);
 #elif defined(ARTY_LCD)
     /* A busy PRESENT stalls the CPU, including interrupt service. Skip
      * that draw and take the newest picture once the panel is idle. */

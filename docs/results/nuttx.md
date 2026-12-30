@@ -148,6 +148,43 @@ The shell rejected `doom x` with status 1. A forced allocation failure on the ne
 
 The owner released the session once on successful return, failed return, explicit exit and both signal paths. The shell refused a concurrent launch and every subsequent launch with status 1. Both `ls /` and `dmesg` still worked. Only the failed-return case rejected an interpreter build that ignored the game's return value. The active-session test rejected three separate builds that omitted release, let the refused caller release the session or released twice. These checks cover task ownership. They do not exercise the LCD.
 
+### TBT Home and relaunch
+
+On 2026-12-28 the [TBT guest](../../firmware/nuttx/README.md#tbt-console) `039c4db3bab8` ran on the TFT simulator at `cc92b4f` with DDR preloaded. Four E1M1 sessions ran 50 tics each. After each session the system heap had 1,174,136 bytes free in one block. The [pin test](../../tests/firmware/check_tbt_home.py) also quit from Home, issued `doom quit` and killed a paused game in separate boots. Each relaunched with the reference opening and the same free memory.
+
+The first restored panel frame matched the last game frame before Home (TFT digest 2,450,351,451). It completed before the next tic. The first five intervals were 1,856,856 to 1,857,249 CPU clocks at 65 MHz. In the [viewer test](../../tests/firmware/check_tbt_rejoin.py) a second viewer left abruptly while waiting at Home. The original viewer rejoined after resume and again after relaunch. Removing both pending-viewer checks in a test build caused a timeout. See [viewer recovery](arty-stream.md#tbt-viewer-recovery-2026-12-28-utc) for the stock result.
+
+Over 35 paced E1M1 updates, entry to `console_advance` through entry to `DG_DrawFrame` took 38,534,707 clocks in total, against 38,665,015 for stock `2b60df334a79` (0.34% less in this sample). The last 35 TFT digests matched. The pause path reserves 768 bytes for the palette and allocates 64,000 bytes for a snapshot only at Home. With two visits to Home and a relaunch, instrumented guest `7c4d382f2366` used 2,832 of 16,336 usable game stack bytes and 2,848 of 8,128 launcher bytes. These are observed high-water marks.
+
+The [native game test](../../tests/firmware/tbt_host/play.c) used a virtual clock for 1, 3 and 70 second pauses. A further 1,000 pauses kept the world still, checked state and picture digests and released the single test allocation each time. Separately, RTL stress guest `24640c0fc406` reaped 1,000 short-lived children without running the engine.
+
+### DOOM OS launcher
+
+On 2026-12-29 the [UAC launcher](../../firmware/nuttx/README.md#tbt-console) at `ea1f2ab` reached Home in the TFT simulator. The [standalone slot](../../tests/firmware/check_tbt_cold.py) `d397336e624f` contained cold guest `97ffd1ef88ad`. With both Ethernet clocks stopped, the first splash frame completed at CPU clock 77,642,224 (1.19 s at 65 MHz) and Home at 460,669,095 (7.09 s). These times start at simulator reset and exclude FPGA configuration. The first and last Hangar frames were 410 ms apart. The [physical panel and SPI readback](arty.md#uac-phobos-standalone-boot) were verified on an earlier revision.
+
+The preloaded guest `e6e21ba765bf` launched from BTN0, paused, resumed and quit to Home. The [pause test](../../tests/firmware/check_tbt_home.py) read TFT digest `2450351451` both before the pause and after restoring the picture and palette. After relaunch, it matched the original E1M1 opening. The [stress image](../../tests/firmware/tbt_stress.c) `4c36d287a9a9` exercised 1,000 task exits with a simulated game. It checked task teardown and heap reuse separately from rendering.
+
+The [preview check](../../tests/firmware/check_tbt.py) matched the same indexed pixels and palettes before and after sharing the drawing code. At `ea1f2ab` the simulator matched Home for UAC, Foundry and Classic. The [UAC reference](../../tests/firmware/tbt_uac.txt) lists expected TFT digests by frame name.
+
+#### Console drivers
+
+On 2026-12-29 the [device test](../../tests/firmware/check_tbt_devices.py) listed all four [console devices](../../firmware/nuttx/README.md#console-devices) in NSH on guest `3980a9a3b3a8` with SW2 high. Stress guest `a1370a892b2b` checked the file operations on both simulated SoCs. An occupied meter path left the original device and the shell available and unwound the new registrations.
+
+The [pace test](../../tests/firmware/check_tbt_pace.py) replayed the E1M1 opening from preloaded DDR with no viewer. Work is the sum of CPU clocks from `console_advance` entry to the display bridge accepting PRESENT on updates 2 through 36. This includes frame accounting and excludes the wait for the next tic.
+
+| Simulated TFT | Work at `c9af423` (`e6e21ba765bf`) | Work with drivers (`3980a9a3b3a8`) | Elapsed clocks for 35 tics with drivers |
+|---|---:|---:|---:|
+| Streaming | 38,742,584 | 38,700,866 | 64,999,945 |
+| Meter fixture, Ethernet clocks stopped | 38,762,672 | 38,721,353 | 65,000,097 |
+
+All 35 TFT digests matched in each replay. Both kept the 35 Hz cadence at 65 MHz. The meter fixture supplies synthetic XADC samples. These comparisons cover this simulated opening only.
+
+#### Earlier Foundry run
+
+On 2026-12-28 the Foundry launcher at `a02f83e` (guest `29fbc404ce5f`) ran four 50-tic games with preloaded DDR. The [session check](../../tests/firmware/check_tbt_sessions.py) matched the Home picture after each game and the Hangar card on the button relaunch. Free heap returned to one block of 1,174,488 bytes each time. The pause test restored TFT digest 2,450,351,451 before the next tic.
+
+The [cold test](../../tests/firmware/check_tbt_cold.py) ran slot `62f680cf5e93` with both Ethernet clocks stopped. At 65 MHz the first splash completed at CPU clock 82,778,615 (1.27 s) and Home at 492,752,208 (7.58 s). These times start in the simulator and exclude FPGA configuration. SW3 entered recovery without reading flash. A changed IWAD word failed readback with SW2 high. A missing data header produced the recovery screen.
+
 ### Headless E1M1
 
 The [game image](../../firmware/nuttx/README.md#game-task) includes the IWAD. Checking TP1 at exit and reporting release failures added 140 bytes (4,764,020 bytes, SHA-256 `a486db3955962bd45edec58022b11a42d8034f8bb0b51b8d16a69d74d42b42d4`). The last five cases link the same objects with [error triggers](../../tests/firmware/nuttx_doom-error.c). The new fault cases and exit path added 788 bytes to that link (4,765,100 bytes, `bf2acf3fc3fdcaa04c89d75c3e35589b5d10d681d643d382a2bec7ee5325de54`). Relinking and draining changed cached timings. Interpreter step counts for the original five sessions stayed the same.

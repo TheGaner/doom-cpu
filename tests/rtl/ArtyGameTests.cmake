@@ -76,6 +76,31 @@ block()
     get_target_property(ddr_image arty-console-ddr DOOM_CPU_FIRMWARE_ROM)
     get_target_property(frame_image arty-console-frame DOOM_CPU_FIRMWARE_ROM)
     doom_cpu_add_fpga_rom(arty-console-preload-rom arty-console-preload rd32imd-arty-boot)
+    # Both profiles execute the same probe from preloaded DDR. The flash
+    # model needs a backing file but the preload ROM never reads the slot.
+    get_target_property(meter_image arty-console-meter DOOM_CPU_FIRMWARE_ROM)
+    add_test(
+        NAME arty_power_tft.guest
+        COMMAND
+            "${sim_dir}/arty-power-tft-sim/app/arty_game_sim" --meter-fixture --flash
+            "${meter_image}" --mii-off --console "${meter_image}" --preload --stop-on-line OK
+            --cycles 2000000
+    )
+    add_test(
+        NAME arty_console.no_meter
+        COMMAND
+            "${sim_dir}/arty-console-sim/app/arty_game_sim" --console "${meter_image}" --preload
+            --stop-on-line NA --cycles 2000000
+    )
+    set_tests_properties(
+        arty_power_tft.guest
+        arty_console.no_meter
+        PROPERTIES
+            WORKING_DIRECTORY "${sim_dir}/arty-console-preload-rom"
+            LABELS "rtl-firmware;arty-ci"
+            TIMEOUT 60
+    )
+    add_dependencies(rtl-firmware-test-inputs arty-console-meter arty-power-tft-sim)
     foreach(config IN ITEMS console console-lcd)
         string(REPLACE "-" "_" suite "${config}")
         add_test(
@@ -554,4 +579,51 @@ block()
             VERBATIM
         )
     endif()
+endblock()
+
+block()
+    ExternalProject_Get_Property(verilator INSTALL_DIR)
+    set(dir "${PROJECT_BINARY_DIR}/targets/power-meter")
+    set(flags -CFLAGS -std=c++20)
+    if(CMAKE_OSX_SYSROOT)
+        list(
+            APPEND flags
+            -CFLAGS
+            "-isysroot ${CMAKE_OSX_SYSROOT}"
+            -LDFLAGS
+            "-isysroot ${CMAKE_OSX_SYSROOT}"
+        )
+    elseif(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
+        # Verilator's queue assertion calls __atomic_is_lock_free with Clang and libstdc++.
+        list(APPEND flags -LDFLAGS -latomic)
+    endif()
+    add_custom_target(power-meter-test-inputs)
+    add_dependencies(rtl-firmware-test-inputs power-meter-test-inputs)
+    foreach(bench IN ITEMS meter drp)
+        if(bench STREQUAL "meter")
+            set(block power_meter)
+            set(test check.sv)
+        else()
+            set(block arty_xadc)
+            set(test drp.sv)
+        endif()
+        get_property(source GLOBAL PROPERTY DOOM_CPU_RTL_BLOCK.${block}.SOURCES)
+        set(tb "${CMAKE_CURRENT_LIST_DIR}/power_meter/${test}")
+        set(exe "${dir}/${bench}/${bench}_check")
+        add_custom_command(
+            OUTPUT "${exe}"
+            COMMAND
+                "${INSTALL_DIR}/bin/verilator" --binary ${flags} -j 2 --Mdir "${dir}/${bench}"
+                -I${dir} --top-module "${bench}_check" -o "${exe}" ${source} "${tb}"
+            DEPENDS verilator ${source} "${tb}" "${dir}/meter_regs.vh"
+            VERBATIM
+        )
+        add_custom_target(power-${bench}-bench DEPENDS "${exe}")
+        add_dependencies(power-meter-test-inputs power-${bench}-bench)
+        add_test(NAME arty_power_tft.${bench} COMMAND "${exe}")
+        set_tests_properties(
+            arty_power_tft.${bench}
+            PROPERTIES LABELS "rtl-firmware;arty-ci" TIMEOUT 10
+        )
+    endforeach()
 endblock()

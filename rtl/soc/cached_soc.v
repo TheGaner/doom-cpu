@@ -11,6 +11,10 @@ module cached_soc
     (input wire clk, gfx_clk, gfx_reset, mem_clk, mem_reset, rx, btn0,
      input wire [RESET_COPIES - 1 : 0] reset,
      input wire [INPUTS_BITS - 1 : 0] buttons,
+`ifdef CACHED_POWER
+     input wire sample_valid,
+     input wire [95 : 0] sample_data,
+`endif
      input wire eth_rx_clk, eth_rx_dv, eth_rxerr, eth_tx_clk,
      input wire [3 : 0] eth_rxd,
      output wire eth_tx_en,
@@ -150,6 +154,24 @@ module cached_soc
     wire [31 : 0] timer_data;
     wire inputs, inputs_response, inputs_fault, inputs_ready;
     wire [31 : 0] inputs_data;
+    // Keep the meter out of the stock RTL entirely. Even constant-zero
+    // selects here change ABC9 mapping in the timing-critical CPU path.
+`ifdef CACHED_POWER
+    wire meter;
+    wire [31 : 0] meter_data;
+    wire [31 : 0] levels = {{(32 - INPUTS_BITS){1'b0}}, buttons};
+`include "meter_id.vh"
+    wire [31 : 0] input_word = {METER_SIGNATURE, levels[15 : 0]};
+    assign meter = held[METER_SLOT] && !write && mask == 4'hf;
+    power_meter #(.CLOCK_HZ(CLOCK_HZ))
+        meter_device(.clk(clk),
+                     .reset(local_reset),
+                     .valid(sample_valid),
+                     .sample(sample_data),
+                     .read(offered && meter),
+                     .word(address[5 : 2]),
+                     .data(meter_data));
+`endif
     wire unused_rx_available, unused_tx_ready;
     wire dma_put, dma_commit, dma_space, mac_rx_irq;
     wire [8 : 0] dma_address;
@@ -197,7 +219,11 @@ module cached_soc
             assign inputs = held[INPUTS_SLOT];
             input_levels controls(.clk(clk),
                                   .reset(local_reset),
+`ifdef CACHED_POWER
+                                  .pins(input_word),
+`else
                                   .pins({{(32 - INPUTS_BITS){1'b0}}, buttons}),
+`endif
                                   .req_valid(offered && inputs),
                                   .req_write(write),
                                   .req_mask(mask),
@@ -293,7 +319,11 @@ module cached_soc
         end
     endgenerate
     wire invalid = !(external_data || rom || scratch || display || serial ||
-                     counters || timer || inputs || flash || ethernet);
+                     counters || timer || inputs || flash || ethernet
+`ifdef CACHED_POWER
+                     || meter
+`endif
+         );
     wire i_ready, i_response, d_response, i_miss, d_miss;
     wire [31 : 0] i_data, d_data;
     wire i_accepted = fetching && code && i_ready;
@@ -524,7 +554,11 @@ module cached_soc
         begin
             if (offered && accepted)
                 offered <= 0;
+`ifdef CACHED_POWER
+            immediate <= literal || (offered && (counters || meter || invalid));
+`else
             immediate <= literal || (offered && (counters || invalid));
+`endif
             response <= answered;
             if (answered)
             begin
@@ -541,8 +575,11 @@ module cached_soc
                         : eth_response    ? eth_data
                         : flash_response  ? flash_data
                         : gfx_response    ? gfx_data
-                        : counters        ? perf_data
-                                          : boot_word;
+`ifdef CACHED_POWER
+                        : meter ? meter_data
+`endif
+                        : counters ? perf_data
+                                   : boot_word;
             end
             if (ready && request)
             begin

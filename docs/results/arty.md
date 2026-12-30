@@ -6,6 +6,157 @@ The board measurements below belong to the image and guest versions listed in ea
 
 See the [indexed video results](arty-stream.md) for routed timing, board playback, input response and the simulated CPU cost of streaming.
 
+## CPU clock trials on the metered TFT
+
+**The full console met timing at 66.600 MHz.** With six-input LUT mapping and seed 6, the longest CPU path took 14.777 ns, leaving 0.238 ns of slack. The router estimated a maximum of 67.673 MHz. The existing [65 MHz board image](#uac-console-drivers-on-the-metered-tft) has a 15.221 ns CPU path. A 66.600 MHz cycle lasts 15.015 ns, so the existing route falls short by 0.206 ns.
+
+These are isolated openXC7 builds of `arty-a7-100t-power-tft` at `e447f56` on 2026-12-29. Both experiments kept the CPU pipeline, 64-entry branch target buffer, caches, boot ROM, XADC, display and Ethernet. Only the CPU clock domain changed rate. DDR still required 83⅓ MHz. Graphics and both MII clocks each required 25 MHz.
+
+- **66.600 MHz** used a dedicated [MMCM](https://docs.amd.com/r/en-US/pg065-clk-wiz/Configuring-Output-Clocks) in place of the CPU PLL. The buffered 100 MHz reference fed `MMCME2_BASE` with `DIVCLK_DIVIDE=5`, `CLKFBOUT_MULT_F=41.625` and `CLKOUT0_DIVIDE_F=12.5`. The SoC received 66,600,000 Hz. Netlist `39a23f11012f` used the standard mapping. Netlist `10e51434b76f` added `-nowidelut` to limit mapping to six-input LUTs.
+- **66⅔ MHz** used output 4 of the existing 1 GHz PLL divided by 15, with no second generator. Netlist `92e51ccb4ef2` used 66,666,667 Hz for integer parameters. The meter counted 6,667, 6,667 and 6,666 clocks in each group of three samples to keep the 10 kHz average.
+
+Routed estimates are in MHz. CPU slack is the required period minus the routed delay. Each run used timing weight 30, criticality exponent 4, alternate routing weights and timing-driven ripup. Rows marked “slack” also used `--router2-slack-order`.
+
+| Clock and mapping | Seed | CPU | DDR | Graphics | MII RX | MII TX | CPU slack (ns) | Result |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| MMCM | 1 | 63.211 | 88.044 | 38.537 | 160.051 | 102.249 | -0.805 | CPU miss |
+| MMCM | 2 | 64.872 | 82.298 | 41.589 | 149.745 | 114.194 | -0.400 | DDR, CPU miss |
+| MMCM | 3 | 64.296 | 95.329 | 40.367 | 129.719 | 103.135 | -0.538 | CPU miss |
+| MMCM | 6 | 64.185 | 93.205 | 39.701 | 160.308 | 101.071 | -0.565 | CPU miss |
+| MMCM | 7 | 64.371 | 100.291 | 39.095 | 126.151 | 100.604 | -0.520 | CPU miss |
+| MMCM | 12 | 65.355 | 96.339 | 38.776 | 153.988 | 107.458 | -0.286 | CPU miss |
+| MMCM | 12 (slack) | 65.539 | 91.458 | 39.850 | 149.098 | 104.877 | -0.243 | CPU miss |
+| MMCM, LUT6 | 1 | — | — | — | — | — | — | stopped |
+| MMCM, LUT6 | 2 | 64.062 | 96.693 | 38.248 | 156.544 | 108.909 | -0.595 | CPU miss |
+| MMCM, LUT6 | 3 | 65.811 | 91.777 | 39.826 | 133.387 | 112.587 | -0.180 | CPU miss |
+| MMCM, LUT6 | 6 | 67.673 | 95.740 | 38.528 | 169.924 | 111.719 | +0.238 | pass |
+| MMCM, LUT6 | 7 | 65.313 | 95.557 | 39.509 | 160.256 | 81.486 | -0.296 | CPU miss |
+| MMCM, LUT6 | 12 | 65.617 | 95.914 | 43.163 | 147.973 | 99.059 | -0.225 | CPU miss |
+| MMCM, LUT6 | 12 (slack) | 65.894 | 92.601 | 42.332 | 146.349 | 96.061 | -0.161 | CPU miss |
+| PLL /15 | 2 | 68.634 | 96.219 | 40.363 | 143.493 | 100.796 | +0.430 | pass |
+| PLL /15 | 3 | 63.163 | 99.840 | 38.117 | 135.355 | 99.771 | -0.832 | CPU miss |
+| PLL /15 | 6 | 65.454 | 94.554 | 41.913 | 158.831 | 106.022 | -0.278 | CPU miss |
+| PLL /15 | 12 | 66.751 | 95.538 | 43.731 | 160.591 | 105.910 | +0.019 | pass |
+
+We stopped LUT6 seed 1 after 650 router iterations with timing violations still present.
+
+All nine crossing delays passed on each successful route. At 66.600 MHz, configuration `073b3c64bf5c` had a minimum crossing margin of 5.765 ns from MII RX into the CPU. At 66⅔ MHz, seed 2 produced configuration `24e9a628e4da` with a 14.570 ns CPU path and 6.561 ns minimum crossing margin. Both configurations passed the DDR and flash wiring checks. Each decoded to 9,012 matching source frames and 436 zero-filled frames.
+
+In RTL simulation the meter accumulated 150 samples in 999,000 clocks at 66.600 MHz and 1,000,000 clocks at 66⅔ MHz. Both energy sums matched on both runs after reset. At both CPU rates the UART exchanged all 256 byte values in each direction with a 500,000 baud peer.
+
+The dedicated MMCM configuration later ran on the [physical board](#e1m1-at-66600-mhz). The 66⅔ MHz alternative remains a routing and simulation result.
+
+### E1M1 at 66.600 MHz
+
+On 2026-12-29 the Arty A7-100T booted the exact 66.600 MHz configuration in FPGA SRAM and ran three E1M1 sessions. Firmware `d673438` carries fractional [load ticks](../../firmware/nuttx/boards/common/timer_scale.h) and uses the generated timer frequency for [UAC telemetry](../../firmware/nuttx/launcher/monitor.c). The isolated guest used a 66,600,000 Hz timer, a UART divider of 133 and a handoff budget of 339,150 clocks. The default 65 MHz launcher and five stock game images rebuilt byte for byte.
+
+The table gives independent observations for each configuration and guest. Each row pools three runs of the same pair in SRAM mode. The [game loop](../../firmware/examples/doomgeneric/console_platform.c) waits for 35 Hz game ticks. FPS counts completed draws over the active interval, including waits between draws. It does not measure uncapped rendering speed. The input includes the shared core and block RAM supply. The measurements use nominal sensor gains without idle subtraction. The two builds differ in FPGA placement, clock generation and firmware, so these readings cannot isolate the effect of clock frequency alone.
+
+| CPU (MHz) | Configuration | UART guest | Draws | Active (s) | FPS | Input (W) | Input (mJ/draw) | Core + BRAM (mJ/draw) |
+|---:|---|---|---:|---:|---:|---:|---:|---:|
+| 65 | `0ac94c87920b` | `3980a9a3b3a8` | 1,582 | 45.253 | 34.959 | 3.066 | 87.702 | 8.563 |
+| 66.6 | `073b3c64bf5c` | `46a5502bf323` | 1,584 | 45.308 | 34.961 | 3.073 | 87.908 | 8.552 |
+
+The 65 MHz sessions ran first. Each launch used `doom` followed by `doom quit` after 15 seconds from status bar initialization. SW3 selected UART recovery. The ROM verified the DDR copies with digests `2b82d6c6` at 65 MHz and `c3ba21ae` at 66.600 MHz. Flash was unchanged.
+
+| CPU (MHz) | Run | Draws | CPU clocks | Samples | 5 V (µJ) | Core + BRAM (µJ) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 65 | 1 | 527 | 979,869,905 | 150,749 | 46,215,598 | 4,510,336 |
+| 65 | 2 | 528 | 981,685,591 | 151,029 | 46,299,248 | 4,520,843 |
+| 65 | 3 | 527 | 979,869,859 | 150,750 | 46,229,671 | 4,515,041 |
+| 66.6 | 1 | 528 | 1,005,830,965 | 151,026 | 46,423,639 | 4,511,960 |
+| 66.6 | 2 | 528 | 1,005,830,957 | 151,025 | 46,410,603 | 4,515,466 |
+| 66.6 | 3 | 528 | 1,005,831,330 | 151,025 | 46,412,185 | 4,518,937 |
+
+Every sample count agreed with the CPU timer to within one 100 µs sample. Across the three launches at 66.600 MHz, NuttX uptime advanced 55.130 s while the host measured 55.134 s. At 65 MHz the corresponding intervals were 55.060 s and 55.064 s. The [four devices](../../firmware/nuttx/README.md#console-devices) registered once each and `rdperf` returned live counters before and after each group. All six sessions returned to Home, answered a shell echo and left 1,173,064 bytes free in one block. JTAG status passed. The physical panel was unconfirmed for these runs.
+
+### Flash installation at 66.600 MHz
+
+On 2026-12-29 I installed configuration `073b3c64bf5c` and the two-record UAC slot `0e1cce350b9e` at `0x400000` on the Arty A7-100T. The cold guest `87f6600707d2` used firmware `d673438` and the isolated clock settings [above](#e1m1-at-66600-mhz). Two full backups matched the previous image `5cacf2ef9440`. Both writes passed programmer verification. All 16 MiB read back as expected (`ce6bfa983e4a`), including the unchanged recovery area at `0xd00000`.
+
+With the 66.600 MHz configuration in SRAM, the CPU read and verified both records in flash. After a JTAG reset, the FPGA loaded its configuration from SPI. **SW3 was on**, so the [boot ROM](../../firmware/examples/arty-game-boot/main.c) selected UART recovery. I sent only the 979,020-byte executable from the first record. The ROM verified its DDR digest `f9b019f1`. The [launcher](../../firmware/nuttx/launcher/cold.c) then read and verified the 4,196,020-byte padded game data from flash. This run leaves automatic boot with SW3 off, a power cycle and physical panel visibility unverified.
+
+All four console devices registered and `rdperf` reported live counters. Each E1M1 session ran for 15 seconds after status bar initialization, returned to Home, answered a shell echo and left 1,173,064 bytes free in one block. JTAG reported configuration complete with no CRC or ID error.
+
+| Run | Draws | CPU clocks | Samples | 5 V (µJ) | Core + BRAM (µJ) |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 527 | 1,003,983,092 | 150,748 | 46,197,906 | 4,415,800 |
+| 2 | 528 | 1,005,830,264 | 151,025 | 46,285,985 | 4,439,282 |
+| 3 | 528 | 1,005,830,427 | 151,025 | 46,301,279 | 4,448,045 |
+
+Over 45.280 seconds the game completed 1,583 draws at **34.960 FPS**. The 5 V input averaged **87.672 mJ per draw**, including **8.404 mJ** on the shared core and block RAM rail. Each count agreed with the timer to within one sample. These totals cover only the SPI configuration with the UART recovery launch.
+
+## UAC console drivers on the metered TFT
+
+On 2026-12-29 the Arty A7-100T ran the [four console drivers](../../firmware/nuttx/README.md#console-devices) at `02ddf4e`. JTAG loaded configuration `0ac94c87920b` into FPGA SRAM. With SW3 high the recovery ROM received UART guest `3980a9a3b3a8` and verified the DDR copy before execution. Flash was unchanged.
+
+NuttShell listed each device once and `rdperf` returned both CPU and cache counters before and after the three games. Each E1M1 run quit to Home, answered a shell echo and left 1,173,064 bytes free in one heap block. UART confirmed the state transitions. Panel visibility and physical button navigation remain unconfirmed for this run.
+
+| Run | Draws | CPU clocks | Samples | 5 V (µJ) | Core + BRAM (µJ) |
+|---|---:|---:|---:|---:|---:|
+| 1 | 527 | 979,869,601 | 150,749 | 46,184,552 | 4,485,664 |
+| 2 | 527 | 979,869,639 | 150,749 | 46,188,059 | 4,491,226 |
+| 3 | 527 | 979,869,498 | 150,749 | 46,180,054 | 4,493,742 |
+| Total | 1,581 | 2,939,608,738 | 452,247 | 138,552,665 | 13,470,632 |
+
+At 65 MHz the three measured intervals totaled 45.225 seconds, or **34.96 FPS**. The [meter](#xadc-energy-per-frame) recorded **87.64 mJ per completed draw** at the 5 V input, including **8.52 mJ** on the shared core and block RAM rail. The 5 V input averaged 3.064 W. Each sample count agreed with the timer to within one 100 µs sample. These values include the waits between draws. The [simulator comparison](nuttx.md#console-drivers) measures work through display submission separately.
+
+## UAC Phobos standalone boot
+
+On 2026-12-29 the [UAC launcher](../../firmware/nuttx/README.md#tbt-console) at `96e60ff` booted from SPI with SW3 down. A full 16 MiB readback `5cacf2ef9440` matched the new two-record slot `650a87f70090` and every byte outside it. The FPGA configuration remained `0ac94c87920b`. The cold guest was `64d2f085bf5b`.
+
+After JPROGRAM, the ROM reported `FLASH OK` at 13.05 seconds. Home and NuttShell were ready at 18.99 seconds. Both boot records came from flash. E1M1 ran for 422 draws at 34.94 FPS, then quit to Home and passed a shell echo. The [meter](#xadc-energy-per-frame) recorded 120,778 samples in 785,059,106 CPU clocks. Mean energy per draw was 87.24 mJ at the 5 V input and 8.30 mJ on the shared core and block RAM rail. The operator confirmed the panel. This run used an FPGA reset with power connected.
+
+The [offline simulation](../../tests/firmware/check_tbt_cold.py) with both Ethernet clocks stopped matched all 21 loading states, Home, eight Hangar frames and the original E1M1 opening at the display pins. The first and last Hangar frames were 410 ms apart. Separate runs rejected a damaged game record with SW2 high and matched the recovery screen for a missing record.
+
+## XADC energy per frame
+
+Three E1M1 runs on `e86c6b5` averaged **87.23 mJ per completed draw** at the 5 V input and **8.23 mJ per draw** on the shared FPGA core and block RAM supply. The 5 V measurement includes that rail. These measurements cover the game loop, including work and waits between draws. They cannot isolate the CPU or the renderer alone. The table shows repeatability with nominal sensor gains. It does not establish absolute accuracy.
+
+| Run | Draws | CPU clocks | Samples | 5 V (µJ) | Core + BRAM (µJ) |
+|---|---:|---:|---:|---:|---:|
+| 1 | 527 | 979,869,608 | 150,749 | 45,969,564 | 4,329,946 |
+| 2 | 527 | 979,869,888 | 150,749 | 45,974,738 | 4,339,070 |
+| 3 | 527 | 979,870,076 | 150,750 | 45,961,652 | 4,343,786 |
+| Total | 1,581 | 2,939,609,572 | 452,248 | 137,905,954 | 13,012,802 |
+
+The CPU timer measured 45.225 seconds at 65 MHz, giving 34.96 FPS and mean powers of 3.049 W and 0.288 W. The hardware integration count agreed with the timer to within one sample in each run. Startup and the return to Home were outside the measured intervals.
+
+The entire 16 MiB flash readback `89589df34c74` matched the expected configuration `0ac94c87920b`, two-record slot `62c7f955dd14` and unchanged remaining bytes. Both records also passed an independent on-board read through the CPU. JPROGRAM reloaded the FPGA from SPI. SW3 was high, so the ROM entered recovery. For these three runs, USB supplied the verified executable from the first record and the launcher read the second record from flash. The cold guest digest was `70d781c1a1da`. UART confirmed Home, launch, quit and shell echo each time. The operator later confirmed the panel on the [UAC build](#uac-phobos-standalone-boot). A physical power cycle with SW3 off remains unconfirmed for that build.
+
+### Placement and volatile test
+
+The [metered TFT](../architecture/arty-a7-soc.md#energy-meter) uses the same clock requirements as the streaming TFT. Routed estimates are in MHz. Default denotes weight 40. Ripup uses weight 30 and timing-driven ripup. Both use criticality exponent 4 and alternate routing weights. Netlist `fcd9d93f4ff3` predates the core current clipping check. Seeds 4, 5 and 9 stopped before timing analysis when `6718f168e18c` superseded it. Mapping the meter separately produced `00f25f672353`, with seeds 6 and 12 stopped during placement. Mapping the CPU separately produced `75275425cd1c`. Seeds 3, 8 and 14 stopped when seed 2 passed. The selected route also passed all nine crossing checks and the frame decoder verified 9,448 configuration frames.
+
+| Netlist | Placement | CPU | DDR | Graphics | MII RX | MII TX | Result |
+|---|---|---:|---:|---:|---:|---:|---|
+| `fcd9d93f4ff3` | ripup 1 | 63.97 | 85.52 | 42.82 | 149.05 | 73.35 | miss |
+| `fcd9d93f4ff3` | ripup 2 | 63.99 | 91.58 | 36.36 | 153.61 | 83.56 | miss |
+| `fcd9d93f4ff3` | ripup 3 | 63.58 | 86.04 | 37.15 | 155.62 | 90.50 | miss |
+| `fcd9d93f4ff3` | ripup 6 | 63.22 | 93.33 | 40.13 | 174.70 | 90.43 | miss |
+| `fcd9d93f4ff3` | ripup 12 | 62.32 | 97.80 | 36.90 | 166.61 | 94.42 | miss |
+| `75275425cd1c` | ripup 1 | 62.25 | 86.32 | 39.86 | 136.86 | 100.24 | miss |
+| `75275425cd1c` | ripup 2 | 65.70 | 99.83 | 37.63 | 142.03 | 99.41 | pass |
+| `75275425cd1c` | ripup 6 | 64.01 | 89.78 | 40.63 | 156.05 | 110.06 | miss |
+| `75275425cd1c` | ripup 7 | 63.30 | 86.33 | 39.05 | 154.23 | 106.66 | miss |
+| `75275425cd1c` | ripup 12 | 63.30 | 90.65 | 39.35 | 159.82 | 112.03 | miss |
+| `6718f168e18c` | ripup 1 | 62.57 | 92.82 | 38.54 | 158.63 | 93.84 | miss |
+| `6718f168e18c` | ripup 2 | 63.36 | 97.29 | 38.89 | 158.88 | 100.44 | miss |
+| `6718f168e18c` | ripup 3 | 62.83 | 87.48 | 41.53 | 165.81 | 97.77 | miss |
+| `6718f168e18c` | default 4 | 58.06 | 83.86 | 40.97 | 170.88 | 99.25 | miss |
+| `6718f168e18c` | default 5 | 60.66 | 99.02 | 42.57 | 152.23 | 90.46 | miss |
+| `6718f168e18c` | ripup 6 | 63.04 | 98.03 | 43.24 | 175.93 | 94.02 | miss |
+| `6718f168e18c` | ripup 7 | 62.28 | 91.16 | 40.41 | 179.82 | 92.28 | miss |
+| `6718f168e18c` | ripup 8 | 63.02 | 95.17 | 40.86 | 182.82 | 78.98 | miss |
+| `6718f168e18c` | ripup 10 | 63.08 | 89.94 | 37.40 | 168.44 | 102.23 | miss |
+| `6718f168e18c` | ripup 11 | 63.28 | 92.31 | 41.21 | 148.37 | 101.20 | miss |
+| `6718f168e18c` | ripup 12 | 61.53 | 91.07 | 35.40 | 151.88 | 85.30 | miss |
+| `6718f168e18c` | ripup 13 | 62.17 | 97.42 | 39.61 | 163.61 | 85.16 | miss |
+| `6718f168e18c` | ripup 14 | 63.94 | 98.14 | 38.82 | 167.20 | 95.90 | miss |
+| `00f25f672353` | ripup 1 | 64.26 | 98.57 | 40.69 | 143.39 | 95.21 | miss |
+
+The physical test used configuration `0ac94c87920b` and volatile guest `401f8f1c0ad2`. E1M1 completed 889 draws in 1,652,107,245 CPU clocks. The 254,171 integration ticks differ from the CPU timer by 4,255 clocks, less than one sample. The readings were 77,642,944 µJ at the 5 V input and 7,442,927 µJ on the shared FPGA core and block RAM supply. That gives 87.34 and 8.37 mJ per draw at 34.98 FPS. These are whole active intervals with no idle subtraction. The rail readings overlap.
+
 ## Cached game and console timing
 
 These are routed estimates in MHz for the RTL at `5be9a28`. Netlists use SHA-256 prefixes. We tried the registered seed at timing weight 40 first. After a miss (\*) we used timing weight 30 with timing-driven ripup, trying seeds 6, 1, 2 and 3 in order until the first pass or the cutoff. The build selects the passing settings where available. CPU, DDR and graphics still require 65, 83⅓ and 25 MHz. Each MII clock requires 25 MHz.

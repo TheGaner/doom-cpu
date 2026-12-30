@@ -617,6 +617,7 @@ class Board
                 if (events)
                     events->packet(incoming, bytes);
             });
+        check_pins();
 #ifdef CACHED_STREAM
         // Ethernet finishes before the last panel pixel. Keep observing
         // pins through CS release, without submitting another request.
@@ -711,10 +712,16 @@ class Board
     }
 
   public:
+    void check_pins() const
+    {
+        if (pins && !pins->done())
+            fail("Incomplete pin script");
+    }
+
     void console(const Image &image, std::string_view marker,
                  std::string_view prompt, std::string_view burst,
                  ConsoleEvents *trace, UartDialog &dialog, bool preload,
-                 uint32_t limit)
+                 uint32_t limit, bool peer)
     {
         events = trace;
         frame_limit = limit;
@@ -728,8 +735,9 @@ class Board
         }
         if (!dialog.done() || !outgoing.bytes.empty())
             fail("Incomplete UART dialog");
-        if (pins && !pins->done())
-            fail("Incomplete pin script");
+        // Only the interactive MII exchange can own later button edges.
+        if (!peer)
+            check_pins();
         if (!image.empty() && !soc.executing)
             fail("Guest did not execute from DDR");
         frame_limit = 0;
@@ -1251,6 +1259,15 @@ try
         std::puts(MODEL_CONFIG);
         return 0;
     }
+#ifdef CACHED_POWER
+    const bool meter_fixture =
+        argc > 1 && std::string_view(argv[1]) == "--meter-fixture";
+    if (meter_fixture)
+    {
+        ++argv;
+        --argc;
+    }
+#endif
 #ifdef CACHED_FLASH
     if (argc < 4 || std::string_view(argv[1]) != "--flash")
         throw std::runtime_error(
@@ -1277,6 +1294,8 @@ try
         if (std::string_view(argv[1]) != "--console")
             throw std::runtime_error("Expected --console after MII mode");
     }
+#else
+    constexpr bool peer = false;
 #endif
 #ifdef CACHED_FLASH
     if (argc < 6 || std::string_view(argv[1]) != "--console")
@@ -1524,6 +1543,15 @@ try
         }
     }
 #endif
+#ifdef CACHED_POWER
+    // Explicit test stimulus only. Without it the simulated ADC stays offline.
+    // Input 3500/512, external 0, core I/V 256/1360, BRAM 1360, aux 2457, die
+    // 2480.
+    soc.sample_valid = meter_fixture;
+    soc.sample_data[0] = 0x00200dacu;
+    soc.sample_data[1] = 0x05501000u;
+    soc.sample_data[2] = 0x9b099955u;
+#endif
     Board board(soc, limit, pins ? &*pins : nullptr);
 #ifdef CACHED_FLASH
     board.load_slot(slot);
@@ -1553,7 +1581,7 @@ try
         }
         board.console(image, argv[argc - 3], prompt, burst,
                       event_arg ? &events : nullptr, dialog, preload,
-                      frame_limit);
+                      frame_limit, peer);
 #ifdef CACHED_FLASH
         board.finish_flash(wait_panel);
 #endif
