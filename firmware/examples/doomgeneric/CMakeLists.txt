@@ -361,7 +361,10 @@ if(BUILD_TESTING)
         "${demo1_dir}/st_lib.c"
     )
     target_include_directories(doom-status-number-test PRIVATE "${engine}")
-    target_compile_definitions(doom-status-number-test PRIVATE ${doomgeneric_defines})
+    target_compile_definitions(
+        doom-status-number-test
+        PRIVATE ${doomgeneric_defines} DOOMGENERIC_LIVE
+    )
     target_compile_features(doom-status-number-test PRIVATE c_std_17)
     set_target_properties(
         doom-status-number-test

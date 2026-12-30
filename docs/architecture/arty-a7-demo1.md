@@ -68,7 +68,7 @@ The TP1 [wall loop](../../firmware/examples/doomgeneric/patches/demo1-short-wall
 
 The CPU draws [fuzz columns](../../firmware/examples/doomgeneric/arty_fuzz.h) in place. After clipping the borders and waiting for TP1, it reads the first upper neighbor. Each new output becomes the upper neighbor for the next pixel. Lower neighbors still come from the live framebuffer. Every load of `COLORMAP` refreshes the CPU copy of row six, including reloads at the same address.
 
-The guests draw a status bar number only when it changes or the bar needs a [full refresh](../results/arty-demo1-software.md#unchanged-status-bar-numbers). The native reference still redraws every number on every frame.
+The DEMO1 guests draw a status bar number only when it changes or the bar needs a [full refresh](../results/arty-demo1-software.md#unchanged-status-bar-numbers). Live NuttX play also redraws numbers when the previous frame showed help, since the help page covers the bar. The native reference still redraws every number on every frame.
 
 ### Graphics SRAM layout
 

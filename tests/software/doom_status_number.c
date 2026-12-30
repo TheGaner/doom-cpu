@@ -20,6 +20,7 @@ enum
 };
 
 boolean automapactive;
+boolean inhelpscreens;
 byte *st_backing_screen;
 static byte screens[2][WIDTH * HEIGHT];
 static byte *screen;
@@ -85,6 +86,21 @@ int main(void)
     st_number_t number, reference;
     STlib_initNum(&number, 100, ST_Y, digits, &value, &visible, 3);
     STlib_initNum(&reference, 100, ST_Y, digits, &value, &visible, 3);
+
+    // Read This! covers the bar after the widgets draw. On the first frame
+    // back, M_Drawer has yet to clear inhelpscreens and no refresh is due.
+    value = 100;
+    screen = screens[0];
+    STlib_updateNum(&number, true);
+    memset(screens, 0xff, sizeof(screens));
+    inhelpscreens = true;
+    STlib_updateNum(&number, false);
+    screen = screens[1];
+    STlib_updateNum(&reference, true);
+    if (memcmp(screens[0], screens[1], sizeof(screens[0])))
+        I_Error("Unchanged digits still show the help screen on return");
+    inhelpscreens = false;
+    value = 0;
 
     // Doom refreshes the first frame after creating or showing the bar.
     boolean refresh = true;
