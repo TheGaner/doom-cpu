@@ -1,0 +1,9 @@
+--- a/st_lib.c
++++ b/st_lib.c
+@@ -97,2 +97,6 @@
+ 
++    // A forced refresh clears the whole bar. Otherwise the digits already
++    // on screen are current, as for the icons and percent signs.
++    if (!refresh && n->oldnum == num)
++	return;
+     n->oldnum = *n->num;
